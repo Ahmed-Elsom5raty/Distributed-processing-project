@@ -1,3 +1,6 @@
+import os
+import time
+
 import numpy as np
 
 
@@ -18,6 +21,15 @@ def assign_chunk(X, centers):
     return sums, counts, sse
 
 
+def run_task(task_id, X_chunk, centers):
+    # run one chunk and record who did it and when
+    start = time.time()
+    sums, counts, sse = assign_chunk(X_chunk, centers)
+    record = {"task_id": task_id, "worker_id": os.getpid(),
+              "start": start, "end": time.time(), "status": "done"}
+    return sums, counts, sse, record
+
+
 def combine(parts, old_centers):
     # merge chunk results into new centers
     sums = sum(p[0] for p in parts)
@@ -33,12 +45,14 @@ def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
                on_progress=None, should_stop=None):
     centers = init.copy()
     chunks = make_chunks(len(X), chunk_size)
+    tasks = []
     it = 0
     for it in range(1, max_iter + 1):
         if should_stop and should_stop():
             it -= 1
             break
         parts = map_fn(X, chunks, centers)
+        tasks += [{**p[3], "iteration": it} for p in parts]
         new, sse = combine(parts, centers)
         shift = np.linalg.norm(new - centers)
         centers = new
@@ -47,4 +61,5 @@ def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
         if shift <= tol:
             break
     final_sse = sum(p[2] for p in map_fn(X, chunks, centers))
-    return {"centers": centers, "iterations": it, "sse": final_sse}
+    return {"centers": centers, "iterations": it, "sse": final_sse,
+            "tasks": tasks}
