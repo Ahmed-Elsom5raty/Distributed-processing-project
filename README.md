@@ -17,6 +17,6 @@ py -m venv .venv
 - `kmeans/sequential.py`: sequential mode
 
 ## Adding a new mode
-Write a `map_fn(X, chunks, centers)` that returns
-`[assign_chunk(X[s:e], centers) for each chunk]` in chunk order,
-then pass it to `run_kmeans`.
+Write a `map_fn(X, chunks, centers)` that calls
+`run_task(i, X[s:e], centers)` for each chunk and returns
+the results in chunk order, then pass it to `run_kmeans`.
