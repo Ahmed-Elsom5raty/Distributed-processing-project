@@ -42,7 +42,7 @@ def combine(parts, old_centers):
 
 
 def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
-               on_progress=None, should_stop=None):
+               on_progress=None, should_stop=None, on_task=None):
     centers = init.copy()
     chunks = make_chunks(len(X), chunk_size)
     tasks = []
@@ -52,7 +52,11 @@ def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
             it -= 1
             break
         parts = map_fn(X, chunks, centers)
-        tasks += [{**p[3], "iteration": it} for p in parts]
+        records = [{**p[3], "iteration": it} for p in parts]
+        tasks += records
+        if on_task:
+            for record in records:
+                on_task(record)
         new, sse = combine(parts, centers)
         shift = np.linalg.norm(new - centers)
         centers = new
