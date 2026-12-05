@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 from kmeans.data import generate_data, init_centers
 from kmeans.multicore import run_multicore
 from kmeans.sequential import run_sequential
-from kmeans.distributed import run_dask
+from kmeans.distributed import run_distributed
 
 
 def _read_rows(csv_path):
@@ -405,7 +405,7 @@ def main():
     )
 
     print("Running Dask Dynamic...")
-    dask_dynamic = run_dask(
+    dask_dynamic = run_distributed(
         X, init, chunk_size,
         workers=workers,
         scheduling="dynamic",
@@ -413,7 +413,7 @@ def main():
     )
 
     print("Running Dask Static...")
-    dask_static = run_dask(
+    dask_static = run_distributed(
         X, init, chunk_size,
         workers=workers,
         scheduling="static",

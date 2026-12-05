@@ -20,12 +20,12 @@ RESULT_KEY = {"bfs": "summary", "pagerank": "ranks", "degree": "degree"}
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--algorithm", default="bfs", choices=RESULT_KEY)
-    parser.add_argument("--n", type=int, default=200_000)
+    parser.add_argument("--n", type=int, default=300_000)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--sources", type=int, default=40)
+    parser.add_argument("--sources", type=int, default=200)
     parser.add_argument("--chunk", type=int, default=1,
                         help="BFS sources per task, or nodes per task")
-    parser.add_argument("--kill-after", type=float, default=1.5,
+    parser.add_argument("--kill-after", type=float, default=1.0,
                         help="seconds after the start at which a worker dies")
     parser.add_argument("--out", default="graph_fault_timeline.png")
     args = parser.parse_args(argv)
@@ -44,7 +44,7 @@ def main(argv=None):
     monitor.stop()
     stats = monitor.snapshot()
 
-    t0 = min(e["time"] for e in result["events"])
+    t0 = min((e["time"] for e in result["events"]), default=time.time())
     print("\nevents:")
     for e in result["events"]:
         detail = {k: v for k, v in e.items() if k not in ("time", "event")}

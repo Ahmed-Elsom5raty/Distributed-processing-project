@@ -10,7 +10,7 @@ from kmeans.data import generate_data, init_centers
 from kmeans.monitor import Monitor
 from kmeans.multicore import run_multicore
 from kmeans.sequential import run_sequential
-from kmeans.distributed import run_dask
+from kmeans.distributed import run_distributed
 
 
 REPEATS = 3
@@ -53,7 +53,7 @@ def run_mode(
         )
 
     if mode == "dask":
-        return run_dask(
+        return run_distributed(
             X,
             init,
             chunk_size,
