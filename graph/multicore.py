@@ -1,5 +1,6 @@
 """Multiprocessing graph mapper backed by shared memory."""
 import os
+import queue
 import time
 from multiprocessing import Pool, shared_memory
 
@@ -69,25 +70,41 @@ def run_multicore(graph, algorithm, chunk_size, workers=None,
                               initargs=(graph.n, specs, share_spec)))
         setup_time = time.perf_counter() - setup_start
 
-        def map_fn(kind, _graph, chunks, payload):
+        def map_fn(kind, _graph, chunks, payload, emit, should_stop):
             if kind == "pagerank":
                 share[:] = payload  # one write, all workers read it
                 payload = None
             jobs = [(i, kind, start, end, payload)
                     for i, (start, end) in enumerate(chunks)]
             if scheduling == "dynamic":
-                return pools[0].map(_worker_task, jobs, chunksize=1)
-            pending = [(ids, pool.map_async(_worker_task,
-                                            [jobs[i] for i in ids],
-                                            chunksize=len(ids)))
-                       for pool, ids in zip(pools,
-                                            static_plan(len(jobs), workers))
-                       if ids]
-            parts = [None] * len(jobs)
-            for ids, handle in pending:
-                for i, part in zip(ids, handle.get()):
-                    parts[i] = part
-            return parts
+                for part in pools[0].imap_unordered(_worker_task, jobs,
+                                                    chunksize=1):
+                    emit(part[1]["task_id"], part)
+                    if should_stop and should_stop():
+                        for pool in pools:
+                            pool.terminate()
+                        return True
+                return False
+            # static: fixed contiguous assignment, drained in completion order
+            completed = queue.Queue()
+            for pool, ids in zip(pools, static_plan(len(jobs), workers)):
+                for i in ids:
+                    pool.apply_async(
+                        _worker_task, (jobs[i],),
+                        callback=lambda part: completed.put(("ok", part)),
+                        error_callback=lambda exc: completed.put(("error", exc)))
+            remaining = len(jobs)
+            while remaining:
+                status, value = completed.get()
+                if status == "error":
+                    raise value
+                remaining -= 1
+                emit(value[1]["task_id"], value)
+                if should_stop and should_stop():
+                    for pool in pools:
+                        pool.terminate()
+                    return True
+            return False
 
         result = run_algorithm(algorithm, graph, chunk_size, map_fn, **kw)
         result.update(setup_time=setup_time, workers=workers,
@@ -95,7 +112,7 @@ def run_multicore(graph, algorithm, chunk_size, workers=None,
         return result
     finally:
         for pool in pools:
-            pool.close()
+            pool.terminate()
         for pool in pools:
             pool.join()
         for shm, view in blocks:

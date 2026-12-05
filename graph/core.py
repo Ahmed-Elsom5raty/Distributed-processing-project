@@ -3,6 +3,8 @@ import time
 
 import numpy as np
 
+from common.events import stopped_event
+
 
 def make_chunks(n, chunk_size):
     # split n items (nodes or BFS sources) into (start, end) ranges
@@ -95,59 +97,83 @@ def run_task(task_id, kind, graph, start, end, payload):
     return result, record
 
 
-def _collect(parts, it, tasks, on_task):
-    # log the task records of one map call, return the results
-    records = [{**p[1], "iteration": it} for p in parts]
-    tasks += records
-    if on_task:
-        for record in records:
+def _emitter(chunks, tasks, on_task, iteration):
+    # results indexed by task id, records delivered as soon as they finish
+    parts = [None] * len(chunks)
+
+    def emit(task_id, part):
+        parts[task_id] = part
+        record = {**part[1], "iteration": iteration}
+        tasks.append(record)
+        if on_task:
             on_task(record)
-    return [p[0] for p in parts]
+
+    return parts, emit
 
 
 def run_bfs(graph, chunk_size, map_fn, sources=None, keep_distances=False,
-            on_progress=None, should_stop=None, on_task=None):
+            on_progress=None, should_stop=None, on_task=None,
+            on_event=None):
     # chunk_size = number of sources per task
     sources = np.asarray(sources, dtype=np.int64)
     if sources.size == 0:
         raise ValueError("BFS needs at least one source")
-    tasks = []
-    summary, distances, it = np.zeros((0, 3), dtype=np.int64), None, 0
-    if not (should_stop and should_stop()):
+    tasks, events = [], []
+    summary, distances, it, stopped = np.zeros((0, 3), dtype=np.int64), None, 0, False
+    if should_stop and should_stop():
+        stopped = True
+    else:
         chunks = make_chunks(len(sources), chunk_size)
-        out = _collect(map_fn("bfs", graph, chunks, (sources, keep_distances)),
-                       1, tasks, on_task)
-        summary = np.concatenate([o[0] for o in out])
-        if keep_distances:
-            distances = np.concatenate([o[1] for o in out])
-        it = 1
-        if on_progress:
-            on_progress(1, 0.0)
+        parts, emit = _emitter(chunks, tasks, on_task, 1)
+        stopped = map_fn("bfs", graph, chunks, (sources, keep_distances),
+                         emit, should_stop)
+        if not stopped:
+            out = [p[0] for p in parts]
+            summary = np.concatenate([o[0] for o in out])
+            if keep_distances:
+                distances = np.concatenate([o[1] for o in out])
+            it = 1
+            if on_progress:
+                on_progress(1, 0.0)
+    if stopped:
+        stopped_event(events, on_event)
     return {"algorithm": "bfs", "summary": summary, "distances": distances,
-            "sources": sources, "iterations": it, "tasks": tasks}
+            "sources": sources, "iterations": it, "tasks": tasks,
+            "converged": bool(it == 1 and not stopped), "stopped": stopped,
+            "events": events}
 
 
 def run_degree(graph, chunk_size, map_fn, balance=False,
-               on_progress=None, should_stop=None, on_task=None):
-    tasks = []
-    degree, it = np.zeros(0, dtype=np.int64), 0
-    if not (should_stop and should_stop()):
+               on_progress=None, should_stop=None, on_task=None,
+               on_event=None):
+    tasks, events = [], []
+    degree, it, stopped = np.zeros(0, dtype=np.int64), 0, False
+    if should_stop and should_stop():
+        stopped = True
+    else:
         chunks = (balanced_chunks(graph, chunk_size) if balance
                   else make_chunks(graph.n, chunk_size))
-        out = _collect(map_fn("degree", graph, chunks, None), 1, tasks, on_task)
-        degree = np.concatenate(out)
-        it = 1
-        if on_progress:
-            on_progress(1, 0.0)
+        parts, emit = _emitter(chunks, tasks, on_task, 1)
+        stopped = map_fn("degree", graph, chunks, None, emit, should_stop)
+        if not stopped:
+            degree = np.concatenate([p[0] for p in parts])
+            it = 1
+            if on_progress:
+                on_progress(1, 0.0)
+    if stopped:
+        stopped_event(events, on_event)
     # same definition as networkx: (in + out) / (n - 1)
     centrality = degree / (graph.n - 1) if graph.n > 1 else np.ones(len(degree))
     return {"algorithm": "degree", "degree": degree, "centrality": centrality,
-            "iterations": it, "tasks": tasks}
+            "iterations": it, "tasks": tasks,
+            "converged": bool(it == 1 and not stopped), "stopped": stopped,
+            "events": events}
 
 
 def run_pagerank(graph, chunk_size, map_fn, damping=0.85, tol=1e-10,
                  max_iter=100, balance=False,
-                 on_progress=None, should_stop=None, on_task=None):
+                 on_progress=None, should_stop=None, on_task=None,
+                 on_event=None):
     n = graph.n
     chunks = (balanced_chunks(graph, chunk_size) if balance
               else make_chunks(n, chunk_size))
@@ -156,25 +182,34 @@ def run_pagerank(graph, chunk_size, map_fn, damping=0.85, tol=1e-10,
     inv = np.zeros(n)
     inv[~dangling] = 1.0 / out_deg[~dangling]
     rank = np.full(n, 1.0 / n)
-    tasks = []
-    it, delta = 0, float("inf")
+    tasks, events = [], []
+    it, delta, stopped, converged = 0, float("inf"), False, False
     for it in range(1, max_iter + 1):
         if should_stop and should_stop():
             it -= 1
+            stopped = True
             break
         # every iteration needs the full rank vector of the one before
         lost = rank[dangling].sum()  # rank of nodes without out-edges
-        parts = _collect(map_fn("pagerank", graph, chunks, rank * inv),
-                         it, tasks, on_task)
-        new = (1 - damping) / n + damping * (np.concatenate(parts) + lost / n)
+        parts, emit = _emitter(chunks, tasks, on_task, it)
+        if map_fn("pagerank", graph, chunks, rank * inv, emit, should_stop):
+            it -= 1
+            stopped = True
+            break
+        new = (1 - damping) / n + damping * (
+            np.concatenate([p[0] for p in parts]) + lost / n)
         delta = float(np.abs(new - rank).sum())
         rank = new
         if on_progress:
             on_progress(it, delta)
         if delta <= tol:
+            converged = True
             break
+    if stopped:
+        stopped_event(events, on_event)
     return {"algorithm": "pagerank", "ranks": rank, "iterations": it,
-            "delta": delta, "tasks": tasks}
+            "delta": delta, "tasks": tasks, "converged": converged,
+            "stopped": stopped, "events": events}
 
 
 ALGORITHMS = {"bfs": run_bfs, "degree": run_degree, "pagerank": run_pagerank}

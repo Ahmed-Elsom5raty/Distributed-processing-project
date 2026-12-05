@@ -1,87 +1,37 @@
 """Dask Distributed graph mapper (LocalCluster on one machine)."""
-import logging
 import os
 import threading
 import time
 import uuid
 
-import numpy as np
-import psutil
-from dask.distributed import Client, LocalCluster
-from distributed.core import Status
+from distributed import as_completed
+
+from common.control import (RunController, kill_busiest_worker,
+                            start_cluster, stop_cluster, worker_info)
+from common.events import emit_event
 
 from .core import ALGORITHMS, run_algorithm, run_task, static_plan
 
-
-def worker_info():
-    # runs on every worker: loads this module there and returns its pid
-    return os.getpid()
-
-
-def start_cluster(workers):
-    cluster = LocalCluster(n_workers=workers, threads_per_worker=1,
-                           processes=True, dashboard_address=None,
-                           worker_dashboard_address=None,
-                           silence_logs=logging.CRITICAL)
-    client = Client(cluster)
-    client.run(worker_info)  # warm up: every worker imports the graph code
-    return cluster, client
-
-
-def stop_cluster(cluster, client):
-    client.close()
-    cluster.close()
+__all__ = ["run_distributed", "start_cluster", "stop_cluster", "kill_worker"]
 
 
 def kill_worker(client, pids, state, events, on_task=None, wait=10.0):
-    """Kill the busiest worker process while a computation is running.
-
-    The tasks it was running are logged as failed. Dask notices that the
-    worker is gone and runs them again on the remaining workers. The nanny
-    that would restart the worker is switched off, so the worker stays dead.
-    """
-    end = time.time() + wait
-    while time.time() < end:
-        busy = {a: k for a, k in client.processing().items() if k and a in pids}
-        if busy:
-            break
-        time.sleep(0.01)
-    else:
-        busy = {}
-    victim = max(busy, key=lambda a: len(busy[a])) if busy else next(iter(pids))
-    lost = list(busy.get(victim, ()))
-    cluster = getattr(client, "cluster", None)
-    for nanny in getattr(cluster, "workers", {}).values():
-        if nanny.worker_address == victim:
-            nanny.status = Status.closing_gracefully  # no restart
-    killed = time.time()
-    psutil.Process(pids[victim]).kill()
-    events.append({"time": killed, "event": "worker_killed",
-                   "worker": victim, "pid": pids[victim],
-                   "running_tasks": len(lost)})
-    for key in lost:
-        record = {"task_id": int(key.rsplit("-", 1)[1]),
-                  "worker_id": pids[victim], "start": killed, "end": killed,
-                  "status": "failed", "iteration": state["iteration"]}
-        state["failed"].append(record)
-        if on_task:
-            on_task(record)
-    while victim in client.scheduler_info()["workers"] and \
-            time.time() < killed + wait:
-        time.sleep(0.01)
-    events.append({"time": time.time(), "event": "failure_detected",
-                   "worker": victim,
-                   "alive": len(client.scheduler_info()["workers"])})
+    """Backwards-compatible single-attempt kill helper."""
+    state.setdefault("failed_keys", set())
+    return kill_busiest_worker(client, pids, state, events, on_task)
 
 
 def run_distributed(graph, algorithm, chunk_size, workers=None,
-                    scheduling="dynamic", client=None, kill_after=None, **kw):
+                    scheduling="dynamic", client=None, kill_after=None,
+                    controller=None, on_event=None, **kw):
     """Run on Dask workers.
 
     client: reuse a running cluster (it is not closed); otherwise one is
     started and stopped here.
     kill_after: seconds after the start of the computation at which one busy
     worker is killed (fault tolerance scenario).
+    controller: optional RunController for an on-demand kill from another
+    thread; kill_after is implemented on top of it.
     """
     if scheduling not in ("dynamic", "static"):
         raise ValueError("scheduling must be 'dynamic' or 'static'")
@@ -97,17 +47,28 @@ def run_distributed(graph, algorithm, chunk_size, workers=None,
     if own:
         cluster, client = start_cluster(workers)
     graph_future = timer = None
+    ctrl = controller if controller is not None else RunController()
     try:
         pids = client.run(worker_info)  # worker address -> pid
         addrs = list(pids)
         # one copy of the graph on every worker, sent once
         graph_future = client.scatter(graph, broadcast=True, hash=False)
         setup_time = time.perf_counter() - setup_start
-        state = {"iteration": 0, "failed": []}
+        state = {"iteration": 0, "failed": [], "failed_keys": set()}
         events = []
         on_task = kw.get("on_task")
 
-        def map_fn(kind, _graph, chunks, payload):
+        def killer():
+            return kill_busiest_worker(client, pids, state, events, on_task,
+                                       on_event)
+
+        ctrl.register(killer)
+        if kill_after is not None:
+            timer = threading.Timer(kill_after, ctrl.kill_worker)
+            timer.daemon = True
+            timer.start()
+
+        def map_fn(kind, _graph, chunks, payload, emit, should_stop):
             state["iteration"] += 1
             token = uuid.uuid4().hex[:8]
             # PageRank: the updated ranks are sent to every worker, every iteration
@@ -124,33 +85,44 @@ def run_distributed(graph, algorithm, chunk_size, workers=None,
                                      arg, key=f"{kind}-{token}-{i}",
                                      pure=False, **where[i])
                        for i, (s, e) in enumerate(chunks)]
-            return client.gather(futures)
+            by_key = {future.key: i for i, future in enumerate(futures)}
+            stopped = False
+            for future in as_completed(futures):
+                ctrl.poll()
+                task_id = by_key[future.key]
+                part = future.result()
+                emit(task_id, part)
+                key = (state["iteration"], task_id)
+                if key in state["failed_keys"]:
+                    state["failed_keys"].discard(key)
+                    emit_event(events, on_event,
+                               {"time": part[1]["end"],
+                                "event": "task_rescheduled",
+                                "task_id": task_id,
+                                "iteration": state["iteration"],
+                                "new_worker": part[1]["worker_id"]})
+                if should_stop and should_stop():
+                    stopped = True
+                    client.cancel(futures)
+                    break
+            return stopped
 
-        if kill_after is not None:
-            timer = threading.Timer(
-                kill_after, kill_worker,
-                (client, pids, state, events, on_task))
-            timer.daemon = True
-            timer.start()
-        result = run_algorithm(algorithm, graph, chunk_size, map_fn, **kw)
+        result = run_algorithm(algorithm, graph, chunk_size, map_fn,
+                               on_event=on_event, **kw)
         if timer is not None:
             timer.join()  # make sure the failure was logged completely
         result["tasks"] += state["failed"]
-        done = {(t["iteration"], t["task_id"]): t for t in result["tasks"]
-                if t["status"] == "done"}
-        rerun = [(f["iteration"], f["task_id"]) for f in state["failed"]]
-        events += [{"time": done[key]["end"], "event": "task_rescheduled",
-                    "task_id": key[1], "iteration": key[0],
-                    "new_worker": done[key]["worker_id"]}
-                   for key in rerun if key in done]
+        result["tasks"].sort(key=lambda t: (t["iteration"], t["task_id"]))
+        result["events"] = sorted(events + result.get("events", []),
+                                  key=lambda e: e["time"])
         result.update(setup_time=setup_time,
                       workers=len(addrs), scheduling=scheduling,
-                      events=sorted(events, key=lambda e: e["time"]),
                       alive_workers=len(client.scheduler_info()["workers"]))
         return result
     finally:
         if timer is not None:
             timer.cancel()
+        ctrl.unregister()
         if graph_future is not None:
             graph_future.release()
         if own:
