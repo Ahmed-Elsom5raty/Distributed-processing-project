@@ -3,3 +3,5 @@ scikit-learn
 pytest
 psutil
 matplotlib
+networkx
+dask[distributed]
