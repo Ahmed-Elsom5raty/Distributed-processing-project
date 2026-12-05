@@ -1,12 +1,30 @@
+"""Dask Distributed K-Means mapper (LocalCluster on one machine)."""
 import os
+import threading
 import time
+import uuid
 
-from distributed import Client, LocalCluster
+from distributed import as_completed
 
-from .core import run_kmeans, run_task
+from common.control import (RunController, kill_busiest_worker,
+                            start_cluster, stop_cluster, worker_info)
+from common.events import emit_event
+
+from .core import run_kmeans, run_task, static_plan
 
 
-def run_dask(
+def _kmeans_task(task_id, X, start, end, centers):
+    # X is the one scattered copy of the dataset; only the slice is used
+    return run_task(task_id, X[start:end], centers)
+
+
+def kill_worker(client, pids, state, events, on_task=None, wait=10.0):
+    """Backwards-compatible single-attempt kill helper."""
+    state.setdefault("failed_keys", set())
+    return kill_busiest_worker(client, pids, state, events, on_task)
+
+
+def run_distributed(
     X,
     init,
     chunk_size,
@@ -17,117 +35,116 @@ def run_dask(
     on_progress=None,
     should_stop=None,
     on_task=None,
+    on_event=None,
+    client=None,
+    kill_after=None,
+    controller=None,
 ):
-    """
-    Run K-Means using Dask Distributed.
+    """Run K-Means using Dask Distributed.
 
     scheduling:
-        - "static": assign chunks to workers using round-robin.
-        - "dynamic": let Dask Scheduler distribute tasks automatically.
+        - "static": contiguous blocks pinned to workers (allow_other_workers
+          is False, so a task always runs on its planned worker).
+        - "dynamic": let the Dask scheduler distribute tasks freely.
+    client: reuse a running cluster (it is not closed); otherwise one is
+    started and stopped here.
+    kill_after: seconds after the start of the computation at which one busy
+    worker is killed (fault tolerance scenario).
+    controller: optional RunController for an on-demand kill from another
+    thread; kill_after is implemented on top of it.
     """
-
-    # Validate scheduling mode
     if scheduling not in ("static", "dynamic"):
-        raise ValueError(
-            "scheduling must be 'static' or 'dynamic'"
-        )
-
-    # Validate number of workers
-    if workers is None:
-        workers = os.cpu_count() or 1
-
+        raise ValueError("scheduling must be 'static' or 'dynamic'")
+    workers = (os.cpu_count() or 1) if workers is None else workers
     if not isinstance(workers, int) or workers < 1:
         raise ValueError("workers must be a positive integer")
 
-    # Create Dask cluster
+    own = client is None
+    cluster = None
     setup_start = time.perf_counter()
-
-    cluster = LocalCluster(
-        n_workers=workers,
-        threads_per_worker=1,
-        processes=True,
-        dashboard_address=None,
-    )
-
-    client = Client(cluster)
-
+    if own:
+        cluster, client = start_cluster(workers)
+    X_future = timer = None
+    ctrl = controller if controller is not None else RunController()
     try:
-        # Wait until all workers are available
-        client.wait_for_workers(workers)
-
+        pids = client.run(worker_info)  # worker address -> pid
+        addrs = list(pids)
+        # one copy of the dataset on every worker, sent once per run
+        X_future = client.scatter(X, broadcast=True, hash=False)
         setup_time = time.perf_counter() - setup_start
+        state = {"iteration": 0, "failed": [], "failed_keys": set()}
+        events = []
 
-        # Get available worker addresses
-        worker_addresses = sorted(
-            client.scheduler_info()["workers"].keys()
-        )
+        def killer():
+            return kill_busiest_worker(client, pids, state, events, on_task,
+                                       on_event)
 
-        if not worker_addresses:
-            raise RuntimeError("No Dask workers are available")
+        ctrl.register(killer)
+        if kill_after is not None:
+            timer = threading.Timer(kill_after, ctrl.kill_worker)
+            timer.daemon = True
+            timer.start()
 
-        # Map function called by run_kmeans in every iteration
-        def map_fn(X, chunks, centers):
+        def map_fn(_X, chunks, centers, emit, should_stop):
+            state["iteration"] += 1
+            token = uuid.uuid4().hex[:8]
+            where = [{}] * len(chunks)
+            if scheduling == "static":
+                where = [None] * len(chunks)
+                for addr, ids in zip(addrs, static_plan(len(chunks), len(addrs))):
+                    for i in ids:
+                        where[i] = {"workers": [addr],
+                                    "allow_other_workers": False}
+            futures = [client.submit(_kmeans_task, i, X_future, s, e, centers,
+                                     key=f"kmeans-{token}-{i}", pure=False,
+                                     **where[i])
+                       for i, (s, e) in enumerate(chunks)]
+            by_key = {future.key: i for i, future in enumerate(futures)}
+            stopped = False
+            for future in as_completed(futures):
+                ctrl.poll()
+                task_id = by_key[future.key]
+                part = future.result()
+                if emit:
+                    emit(task_id, part)
+                key = (state["iteration"], task_id)
+                if key in state["failed_keys"]:
+                    state["failed_keys"].discard(key)
+                    emit_event(events, on_event,
+                               {"time": part[3]["end"],
+                                "event": "task_rescheduled",
+                                "task_id": task_id,
+                                "iteration": state["iteration"],
+                                "new_worker": part[3]["worker_id"]})
+                if should_stop and should_stop():
+                    stopped = True
+                    client.cancel(futures)
+                    break
+            return stopped
 
-            futures = []
-
-            for task_id, (start, end) in enumerate(chunks):
-
-                submit_options = {
-                    "pure": False,
-                    "retries": 2,
-                }
-
-                if scheduling == "static":
-                    # Assign tasks to workers in round-robin order
-                    preferred_worker = worker_addresses[
-                        task_id % len(worker_addresses)
-                    ]
-
-                    submit_options.update({
-                        "workers": [preferred_worker],
-                        "allow_other_workers": True,
-                    })
-
-                # Dynamic mode: no worker restriction.
-                # Dask Scheduler chooses an available worker.
-
-                future = client.submit(
-                    run_task,
-                    task_id,
-                    X[start:end],
-                    centers,
-                    **submit_options,
-                )
-
-                futures.append(future)
-
-            # Wait for all tasks and collect their results
-            results = client.gather(futures)
-
-            return results
-
-        # Execute K-Means
-        result = run_kmeans(
-            X,
-            init,
-            chunk_size,
-            map_fn,
-            max_iter=max_iter,
-            tol=tol,
-            on_progress=on_progress,
-            should_stop=should_stop,
-            on_task=on_task,
-        )
-
-        # Add Distributed execution information
-        result.update({
-            "setup_time": setup_time,
-            "workers": workers,
-            "scheduling": scheduling,
-        })
-
+        result = run_kmeans(X, init, chunk_size, map_fn, max_iter=max_iter,
+                            tol=tol, on_progress=on_progress,
+                            should_stop=should_stop, on_task=on_task,
+                            on_event=on_event)
+        if timer is not None:
+            timer.join()  # make sure the failure was logged completely
+        result["tasks"] += state["failed"]
+        result["tasks"].sort(key=lambda t: (t["iteration"], t["task_id"]))
+        result["events"] = sorted(events + result.get("events", []),
+                                  key=lambda e: e["time"])
+        result.update(setup_time=setup_time, workers=len(addrs),
+                      scheduling=scheduling,
+                      alive_workers=len(client.scheduler_info()["workers"]))
         return result
-
     finally:
-        client.close()
-        cluster.close()
+        if timer is not None:
+            timer.cancel()
+        ctrl.unregister()
+        if X_future is not None:
+            X_future.release()
+        if own:
+            stop_cluster(cluster, client)
+
+
+# old name, kept so existing scripts keep working
+run_dask = run_distributed

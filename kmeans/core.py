@@ -3,10 +3,18 @@ import time
 
 import numpy as np
 
+from common.events import stopped_event
+
 
 def make_chunks(n, chunk_size):
     # split n rows into (start, end) ranges
     return [(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
+
+
+def static_plan(n_tasks, workers):
+    # task ids of each worker, fixed before execution (contiguous blocks)
+    return [list(map(int, block))
+            for block in np.array_split(np.arange(n_tasks), workers)]
 
 
 def assign_chunk(X, centers):
@@ -42,28 +50,51 @@ def combine(parts, old_centers):
 
 
 def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
-               on_progress=None, should_stop=None, on_task=None):
+               on_progress=None, should_stop=None, on_task=None,
+               on_event=None):
     centers = init.copy()
     chunks = make_chunks(len(X), chunk_size)
-    tasks = []
-    it = 0
+    tasks, events = [], []
+    it, stopped, converged, last_sse = 0, False, False, 0.0
     for it in range(1, max_iter + 1):
         if should_stop and should_stop():
             it -= 1
+            stopped = True
             break
-        parts = map_fn(X, chunks, centers)
-        records = [{**p[3], "iteration": it} for p in parts]
-        tasks += records
-        if on_task:
-            for record in records:
+        parts = [None] * len(chunks)
+
+        def emit(task_id, part):
+            parts[task_id] = part
+            record = {**part[3], "iteration": it}
+            tasks.append(record)
+            if on_task:
                 on_task(record)
+
+        if map_fn(X, chunks, centers, emit, should_stop):
+            it -= 1
+            stopped = True
+            break
         new, sse = combine(parts, centers)
+        last_sse = sse
         shift = np.linalg.norm(new - centers)
         centers = new
         if on_progress:
             on_progress(it, shift, sse)
         if shift <= tol:
+            converged = True
             break
-    final_sse = sum(p[2] for p in map_fn(X, chunks, centers))
+    if stopped:
+        stopped_event(events, on_event)
+        final_sse, sse_time = last_sse, 0.0
+    else:
+        # final SSE pass: same chunks, same order, but not logged as tasks
+        final_parts = [None] * len(chunks)
+        sse_start = time.perf_counter()
+        map_fn(X, chunks, centers,
+               lambda task_id, part: final_parts.__setitem__(task_id, part),
+               None)
+        sse_time = time.perf_counter() - sse_start
+        final_sse = sum(p[2] for p in final_parts)
     return {"centers": centers, "iterations": it, "sse": final_sse,
-            "tasks": tasks}
+            "converged": converged, "stopped": stopped, "tasks": tasks,
+            "sse_time": sse_time, "events": events}
