@@ -14,6 +14,25 @@ def _read_rows(csv_path):
         return list(csv.DictReader(f))
 
 
+# fixed settings, so that only the thing being compared changes
+BASE_K = 5
+BASE_CHUNK = 10_000
+
+
+def _base_rows(csv_path):
+    """Rows sharing one (K, chunk size), without static scheduling runs."""
+    rows = [r for r in _read_rows(csv_path) if r["scheduling"] != "static"]
+    pairs = [(int(r["k"]), int(r["chunk_size"])) for r in rows]
+    base = (BASE_K, BASE_CHUNK)
+    if base not in pairs:  # e.g. --quick runs: use the most common pair
+        base = max(set(pairs), key=pairs.count)
+    return [r for r, pair in zip(rows, pairs) if pair == base]
+
+
+def _settings(rows):
+    return f"K={rows[0]['k']}, chunk size={int(rows[0]['chunk_size']):,}"
+
+
 def plot_timeline(tasks, path="timeline.png", title="Worker task timeline"):
     workers = sorted({t["worker_id"] for t in tasks})
     if not tasks:
@@ -35,7 +54,7 @@ def plot_timeline(tasks, path="timeline.png", title="Worker task timeline"):
 
 
 def plot_execution_time(csv_path="results.csv", path="execution_time.png"):
-    rows = _read_rows(csv_path)
+    rows = _base_rows(csv_path)
     sizes = sorted({int(r["n"]) for r in rows})
     modes = list(dict.fromkeys(r["mode"] for r in rows))
     # For each mode and size, show its fastest measured configuration.
@@ -54,7 +73,7 @@ def plot_execution_time(csv_path="results.csv", path="execution_time.png"):
     ax.set_xlabel("dataset size (points)")
     ax.set_ylabel("time (seconds)")
     ax.set_yscale("log")
-    ax.set_title("Execution time by mode and dataset size")
+    ax.set_title(f"Execution time by mode ({_settings(rows)})")
     ax.legend()
     fig.tight_layout()
     fig.savefig(path, dpi=150)
@@ -62,7 +81,7 @@ def plot_execution_time(csv_path="results.csv", path="execution_time.png"):
 
 
 def plot_speedup(csv_path="results.csv", path="speedup.png"):
-    rows = _read_rows(csv_path)
+    rows = _base_rows(csv_path)
     sizes = sorted({int(r["n"]) for r in rows})
     modes = [mode for mode in dict.fromkeys(r["mode"] for r in rows)
              if mode != "sequential"]
@@ -96,6 +115,7 @@ def plot_speedup(csv_path="results.csv", path="speedup.png"):
         ax.set_title(title)
         ax.set_xticks(xs)
         ax.legend(fontsize="small")
+    fig.suptitle(_settings(rows))
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -104,6 +124,10 @@ def plot_speedup(csv_path="results.csv", path="speedup.png"):
 def plot_chunk_size(csv_path="results.csv", path="chunk_size.png"):
     rows = [r for r in _read_rows(csv_path)
             if int(r["n"]) == 100_000 and int(r["k"]) == 5]
+    # compare parallel runs at one worker count only (the largest)
+    most = max((int(r["workers"]) for r in rows), default=1)
+    rows = [r for r in rows
+            if r["mode"] == "sequential" or int(r["workers"]) == most]
     series = {}
     for row in rows:
         label = row["mode"]

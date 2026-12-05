@@ -59,3 +59,17 @@ def test_stop_and_invalid_scheduling():
     assert np.array_equal(result["centers"], init)
     with pytest.raises(ValueError):
         run_multicore(X, init, 100, workers=2, scheduling="random")
+
+
+def test_static_assignment_is_fixed():
+    X = generate_data(1_000)
+    result = run_multicore(X, init_centers(X, 5), 100, workers=2,
+                           scheduling="static")
+    owners = {}
+    for task in result["tasks"]:
+        owners.setdefault(task["task_id"], set()).add(task["worker_id"])
+    # every task stays on one worker, and each worker gets its own half
+    assert all(len(ids) == 1 for ids in owners.values())
+    first = set().union(*(owners[i] for i in range(5)))
+    second = set().union(*(owners[i] for i in range(5, 10)))
+    assert len(first) == len(second) == 1 and first != second
