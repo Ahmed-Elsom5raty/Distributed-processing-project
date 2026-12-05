@@ -108,3 +108,25 @@ def test_fault_tolerance_pagerank():
     assert dk["alive_workers"] == 2
     assert dk["iterations"] == seq["iterations"] == 30
     assert np.array_equal(dk["ranks"], seq["ranks"])
+
+
+def test_static_pins_tasks(client):
+    g = generate_graph(1_000, 4)
+    result = run_distributed(g, "degree", 100, client=client,
+                             scheduling="static")
+    owners = {t["task_id"]: t["worker_id"] for t in result["tasks"]}
+    # each worker gets its own contiguous half of the tasks
+    assert len({owners[i] for i in range(5)}) == 1
+    assert len({owners[i] for i in range(5, 10)}) == 1
+    assert owners[0] != owners[5]
+
+
+def test_on_task_is_live_bfs(client):
+    g = generate_graph(50_000, 5)
+    calls = []
+    result = run_distributed(g, "bfs", 1, client=client,
+                             sources=pick_sources(g, 20),
+                             on_task=lambda record: calls.append(
+                                 record["end"]))
+    assert len(calls) == len(result["tasks"])
+    assert calls[0] < max(t["end"] for t in result["tasks"])

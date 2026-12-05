@@ -1,147 +1,75 @@
 import numpy as np
+import pytest
 
-from kmeans.data import generate_data, init_centers
-from kmeans.sequential import run_sequential
-from kmeans.multicore import run_multicore
-from kmeans.distributed import run_dask
+pytest.importorskip("distributed")
 
-
-def print_result(name, result):
-    print(f"\n{name}")
-    print("-" * 40)
-    print("SSE:", result["sse"])
-    print("Iterations:", result["iterations"])
-    print("Final Centers:")
-    print(result["centers"])
+from common.control import start_cluster, stop_cluster  # noqa: E402
+from kmeans.data import generate_data, init_centers  # noqa: E402
+from kmeans.distributed import run_distributed  # noqa: E402
+from kmeans.sequential import run_sequential  # noqa: E402
 
 
-if __name__ == "__main__":
+@pytest.fixture(scope="module")
+def client():
+    cluster, client = start_cluster(2)
+    yield client
+    stop_cluster(cluster, client)
 
-    # 1. Generate dataset
-    print("=" * 50)
-    print("DISTRIBUTED K-MEANS CORRECTNESS TEST")
-    print("=" * 50)
 
-    X = generate_data(1000, k=3)
-    initial = init_centers(X, 3)
+@pytest.mark.parametrize("scheduling", ["dynamic", "static"])
+def test_matches_sequential(client, scheduling):
+    X = generate_data(1_003, k=3)
+    init = init_centers(X, 3)
+    seq = run_sequential(X, init, 101)
+    dk = run_distributed(X, init, 101, client=client, scheduling=scheduling)
+    assert dk["iterations"] == seq["iterations"]
+    assert np.array_equal(dk["centers"], seq["centers"])
+    assert dk["sse"] == seq["sse"]
+    assert dk["workers"] == 2 and dk["alive_workers"] == 2
+    assert dk["scheduling"] == scheduling
 
-    print("\nDataset Size:", len(X))
-    print("Number of Clusters:", len(initial))
-    print("Chunk Size: 200")
-    print("Workers: 2")
 
-    # 2. Sequential execution
-    seq = run_sequential(
-        X,
-        initial,
-        chunk_size=200
-    )
+@pytest.mark.parametrize("workers,chunk", [(1, 333), (3, 7), (2, 5_000)])
+def test_edge_shapes(workers, chunk):
+    # one worker, more workers than chunks, a chunk bigger than the data
+    X = generate_data(1_000, k=5)
+    init = init_centers(X, 5)
+    seq = run_sequential(X, init, chunk)
+    dk = run_distributed(X, init, chunk, workers=workers)
+    assert np.array_equal(dk["centers"], seq["centers"])
+    assert dk["sse"] == seq["sse"]
+    chunks = -(-len(X) // chunk)
+    assert len(dk["tasks"]) == chunks * dk["iterations"]
 
-    # 3. Multi-core execution
-    multi = run_multicore(
-        X,
-        initial,
-        chunk_size=200,
-        workers=2
-    )
 
-    # 4. Dask Static Scheduling
-    static = run_dask(
-        X,
-        initial,
-        chunk_size=200,
-        workers=2,
-        scheduling="static"
-    )
+def test_static_pins_tasks(client):
+    X = generate_data(1_000, k=5)
+    result = run_distributed(X, init_centers(X, 5), 100, client=client,
+                             scheduling="static")
+    owners = {}
+    for task in result["tasks"]:
+        owners.setdefault(task["task_id"], set()).add(task["worker_id"])
+    # every task stays on one worker, and each worker gets its own half
+    assert all(len(ids) == 1 for ids in owners.values())
+    first = set().union(*(owners[i] for i in range(5)))
+    second = set().union(*(owners[i] for i in range(5, 10)))
+    assert len(first) == len(second) == 1 and first != second
 
-    # 5. Dask Dynamic Scheduling
-    dynamic = run_dask(
-        X,
-        initial,
-        chunk_size=200,
-        workers=2,
-        scheduling="dynamic"
-    )
 
-    # 6. Print results
-    print_result("SEQUENTIAL", seq)
-    print_result("MULTI-CORE", multi)
-    print_result("DASK STATIC", static)
-    print_result("DASK DYNAMIC", dynamic)
-
-    # 7. Compare SSE
-    print("\n" + "=" * 50)
-    print("SSE COMPARISON")
-    print("=" * 50)
-
-    print("Sequential == Multi-core:",
-          np.isclose(seq["sse"], multi["sse"]))
-
-    print("Sequential == Dask Static:",
-          np.isclose(seq["sse"], static["sse"]))
-
-    print("Sequential == Dask Dynamic:",
-          np.isclose(seq["sse"], dynamic["sse"]))
-
-    # 8. Compare iterations
-    print("\n" + "=" * 50)
-    print("ITERATIONS COMPARISON")
-    print("=" * 50)
-
-    print("Sequential == Multi-core:",
-          seq["iterations"] == multi["iterations"])
-
-    print("Sequential == Dask Static:",
-          seq["iterations"] == static["iterations"])
-
-    print("Sequential == Dask Dynamic:",
-          seq["iterations"] == dynamic["iterations"])
-
-    # 9. Compare final centers
-    print("\n" + "=" * 50)
-    print("FINAL CENTERS COMPARISON")
-    print("=" * 50)
-
-    print("Sequential == Multi-core:",
-          np.allclose(seq["centers"], multi["centers"]))
-
-    print("Sequential == Dask Static:",
-          np.allclose(seq["centers"], static["centers"]))
-
-    print("Sequential == Dask Dynamic:",
-          np.allclose(seq["centers"], dynamic["centers"]))
-
-    # 10. Task information
-    print("\n" + "=" * 50)
-    print("TASK INFORMATION")
-    print("=" * 50)
-
-    print("Static Tasks:", len(static["tasks"]))
-    print("Dynamic Tasks:", len(dynamic["tasks"]))
-
-    print("Static Workers:", static["workers"])
-    print("Dynamic Workers:", dynamic["workers"])
-
-    # 11. Final correctness status
-    checks = [
-        np.isclose(seq["sse"], multi["sse"]),
-        np.isclose(seq["sse"], static["sse"]),
-        np.isclose(seq["sse"], dynamic["sse"]),
-
-        seq["iterations"] == multi["iterations"],
-        seq["iterations"] == static["iterations"],
-        seq["iterations"] == dynamic["iterations"],
-
-        np.allclose(seq["centers"], multi["centers"]),
-        np.allclose(seq["centers"], static["centers"]),
-        np.allclose(seq["centers"], dynamic["centers"]),
-    ]
-
-    print("\n" + "=" * 50)
-
-    if all(checks):
-        print("ALL CORRECTNESS TESTS PASSED!")
-    else:
-        print("SOME CORRECTNESS TESTS FAILED!")
-
-    print("=" * 50)
+def test_result_fields_and_stop(client):
+    X = generate_data(1_000, k=5)
+    init = init_centers(X, 5)
+    result = run_distributed(X, init, 100, client=client)
+    for key in ("centers", "sse", "iterations", "converged", "stopped",
+                "tasks", "setup_time", "workers", "scheduling", "sse_time",
+                "events", "alive_workers"):
+        assert key in result
+    assert result["setup_time"] >= 0 and result["sse_time"] >= 0
+    assert len(result["tasks"]) == 10 * result["iterations"]
+    assert all(t["status"] == "done" and "worker_id" in t
+               for t in result["tasks"])
+    stopped = run_distributed(X, init, 100, client=client,
+                              should_stop=lambda: True)
+    assert stopped["iterations"] == 0 and stopped["stopped"] is True
+    with pytest.raises(ValueError):
+        run_distributed(X, init, 100, client=client, scheduling="random")
