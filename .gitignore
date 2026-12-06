@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 *.csv
 *.png
+!docs/*.png
+results/

@@ -5,3 +5,6 @@ psutil
 matplotlib
 networkx
 dask[distributed]
+PySide6-Essentials
+reportlab
+pytest-qt
