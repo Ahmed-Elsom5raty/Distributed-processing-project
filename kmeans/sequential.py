@@ -1,7 +1,7 @@
 from .core import run_kmeans, run_task
 
 
-def sequential_map(X, chunks, centers, emit, should_stop):
+def sequential_map(X, chunks, centers, emit, should_stop, log=True):
     # process chunks one after another, reporting each one immediately
     for i, (s, e) in enumerate(chunks):
         part = run_task(i, X[s:e], centers)

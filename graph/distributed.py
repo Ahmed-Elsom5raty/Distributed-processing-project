@@ -87,10 +87,9 @@ def run_distributed(graph, algorithm, chunk_size, workers=None,
                        for i, (s, e) in enumerate(chunks)]
             by_key = {future.key: i for i, future in enumerate(futures)}
             stopped = False
-            for future in as_completed(futures):
+            for future, part in as_completed(futures, with_results=True):
                 ctrl.poll()
                 task_id = by_key[future.key]
-                part = future.result()
                 emit(task_id, part)
                 key = (state["iteration"], task_id)
                 if key in state["failed_keys"]:

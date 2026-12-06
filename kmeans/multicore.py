@@ -49,7 +49,7 @@ def run_multicore(X, init, chunk_size, workers=None, scheduling="dynamic", **kw)
                                         source.dtype.str)))
         setup_time = time.perf_counter() - setup_start
 
-        def map_fn(_unused_X, chunks, centers, emit, should_stop):
+        def map_fn(_unused_X, chunks, centers, emit, should_stop, log=True):
             jobs = [(i, start, end, centers)
                     for i, (start, end) in enumerate(chunks)]
             if scheduling == "dynamic":

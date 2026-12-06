@@ -92,7 +92,7 @@ def run_kmeans(X, init, chunk_size, map_fn, max_iter=100, tol=1e-6,
         sse_start = time.perf_counter()
         map_fn(X, chunks, centers,
                lambda task_id, part: final_parts.__setitem__(task_id, part),
-               None)
+               None, log=False)
         sse_time = time.perf_counter() - sse_start
         final_sse = sum(p[2] for p in final_parts)
     return {"centers": centers, "iterations": it, "sse": final_sse,

@@ -22,9 +22,12 @@ def test_on_task_is_live_degree():
     g = generate_graph(300_000, 5)
     calls = []
     result = run_sequential(g, "degree", 3_000,
-                            on_task=lambda record: calls.append(time.time()))
-    assert len(calls) == len(result["tasks"])
-    assert calls[0] < max(t["end"] for t in result["tasks"])
+                            on_task=lambda record: calls.append(record),
+                            should_stop=lambda: len(calls) >= 1)
+    # the first task is reported before the algorithm's next stop check
+    assert result["stopped"] is True
+    assert len(calls) == 1
+    assert result["tasks"] == calls
 
 
 def test_on_task_is_live_multicore():

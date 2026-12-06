@@ -16,14 +16,18 @@ py -m venv .venv
 - `kmeans/core.py`: shared K-Means math and main loop
 - `kmeans/sequential.py`: sequential mode
 - `kmeans/multicore.py`: multiprocessing mode using shared memory
+- `kmeans/distributed.py`: Dask mode (`run_distributed`, alias `run_dask`)
 - `kmeans/monitor.py`: CPU and memory sampling plus task counters
+- `common/control.py`: cluster helpers and `RunController` (kill a worker)
+- `common/events.py`: event helpers shared by every mode
 - `benchmark.py`: CSV benchmark runner
 - `charts.py`: task timelines and benchmark charts
 
 ## Adding a new mode
-Write a `map_fn(X, chunks, centers)` that calls
-`run_task(i, X[s:e], centers)` for each chunk and returns
-the results in chunk order, then pass it to `run_kmeans`.
+Write a `map_fn(X, chunks, centers, emit, should_stop, log=True)` that calls
+`run_task(i, X[s:e], centers)` for each chunk and calls `emit(i, part)` in
+chunk order; return `True` if it stopped early. Then pass it to `run_kmeans`.
+`log=False` marks the final, non-logged SSE pass.
 
 ## Multi-core usage
 
@@ -44,6 +48,63 @@ input order, preserving the sequential reduction order. `run_multicore` also
 returns `setup_time`, `workers`, and `scheduling` alongside the sequential
 result fields. Put multiprocessing entry points behind `if __name__ ==
 "__main__":` when running a script on Windows.
+
+## Distributed usage (Dask)
+
+```python
+from kmeans.data import generate_data, init_centers
+from kmeans.distributed import run_distributed
+
+X = generate_data(100_000, k=5)
+initial = init_centers(X, 5)
+result = run_distributed(X, initial, chunk_size=10_000, workers=4,
+                         scheduling="dynamic", max_iter=100, tol=1e-6)
+print(result["centers"], result["iterations"], result["sse"],
+      result["converged"])
+```
+
+`run_distributed` (also available as `run_dask`) starts a `LocalCluster` and
+stops it again, or reuses one you pass as `client=` (it is then left open).
+`scheduling` is `dynamic` or `static`; static tasks are pinned to their planned
+worker (`allow_other_workers=False`). The dataset is scattered once per run
+(`broadcast=True`). The result has the sequential fields plus `setup_time`,
+`workers`, `alive_workers`, `scheduling`, `sse_time`, `converged`, `stopped`
+and `events`.
+
+## Live hooks (GUI)
+
+Every mode (sequential, multicore, distributed) accepts the same hooks:
+
+- `on_progress(iteration, shift, sse)` after each K-Means iteration (graph:
+  `on_progress(iteration, delta)`).
+- `on_task(record)` as soon as a task finishes, before the run returns. The
+  record is `{"task_id", "worker_id", "start", "end", "status", "iteration"}`
+  (`status` is `"done"` or `"failed"`). In Dask, a task killed with its worker
+  is reported as `failed`, then again as `done` on the worker that reruns it.
+- `should_stop()` is polled between tasks/iterations; returning `True` stops
+  the run and sets `result["stopped"]` (partial results are discarded).
+- `on_event(event)` receives the live event timeline (also in `result["events"]`).
+
+Events are plain dicts with `time` and `event`: `stopped`,
+`worker_killed` (`worker`, `pid`, `running_tasks`), `failure_detected`
+(`worker`, `alive`) and `task_rescheduled` (`task_id`, `iteration`,
+`new_worker`).
+
+### Killing a worker on demand
+
+```python
+from common.control import RunController
+
+ctrl = RunController()
+result = run_distributed(X, initial, 10_000, workers=4,
+                         controller=ctrl, on_event=print)
+# from another thread / GUI button:
+ctrl.kill_worker(timeout=10)
+```
+
+`controller` is the thread-safe handle for a GUI button; `kill_after=seconds`
+does the same on a timer. `common.control` also exports `start_cluster`,
+`stop_cluster` and `worker_info` if you want to manage the cluster yourself.
 
 ## Benchmark and charts
 
@@ -108,9 +169,12 @@ task, except for BFS where it is sources per task. Every result is a dict with
 `tasks` (task log: `task_id`, `worker_id`, `start`, `end`, `status`,
 `iteration`) and `iterations`, plus `ranks` (PageRank), `summary` (BFS: nodes
 reached, sum of distances, farthest distance per source; `keep_distances=True`
-also returns the full distance rows) or `degree`/`centrality`. The parallel
-modes also return `setup_time`, `workers` and `scheduling`. The hooks of
-K-Means work here too: `on_progress`, `should_stop`, `on_task`.
+also returns the full distance rows) or `degree`/`centrality`. Every result also
+has `converged`, `stopped` and `events`. The parallel modes add `setup_time`,
+`workers` and `scheduling`; Dask also adds `alive_workers`. The hooks are the
+same as K-Means: `on_progress`, `should_stop`, `on_task`, `on_event`.
+`run_distributed` additionally accepts `client=` (reuse a cluster),
+`controller=` (a `RunController`) and `kill_after=seconds`.
 `balance=True` (PageRank, degree) cuts chunks with equal work instead of
 equal node count.
 

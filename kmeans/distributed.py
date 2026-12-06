@@ -85,8 +85,7 @@ def run_distributed(
             timer.daemon = True
             timer.start()
 
-        def map_fn(_X, chunks, centers, emit, should_stop):
-            state["iteration"] += 1
+        def map_fn(_X, chunks, centers, emit, should_stop, log=True):
             token = uuid.uuid4().hex[:8]
             where = [{}] * len(chunks)
             if scheduling == "static":
@@ -99,12 +98,18 @@ def run_distributed(
                                      key=f"kmeans-{token}-{i}", pure=False,
                                      **where[i])
                        for i, (s, e) in enumerate(chunks)]
+            if not log:
+                # final SSE pass: no live events, one batched gather
+                for i, part in enumerate(client.gather(futures)):
+                    if emit:
+                        emit(i, part)
+                return False
+            state["iteration"] += 1
             by_key = {future.key: i for i, future in enumerate(futures)}
             stopped = False
-            for future in as_completed(futures):
+            for future, part in as_completed(futures, with_results=True):
                 ctrl.poll()
                 task_id = by_key[future.key]
-                part = future.result()
                 if emit:
                     emit(task_id, part)
                 key = (state["iteration"], task_id)
