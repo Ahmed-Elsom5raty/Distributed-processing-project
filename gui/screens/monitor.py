@@ -258,15 +258,16 @@ class MonitorScreen(QWidget):
                 f"color: {self.theme.failure}; padding: 4px 10px; "
                 "border-radius: 8px; font-weight: 700;")
             self.banner.setVisible(True)
+            self.banner.adjustSize()
         elif name == "task_rescheduled":
             item.setForeground(QColor(self.theme.recovery))
-            self.banner.setText("Worker killed \u2014 task rescheduled and "
-                                "recovered")
+            self.banner.setText("Worker killed \u2014 task recovered")
             self.banner.setStyleSheet(
                 f"background: {self.theme.recovery}22; "
                 f"color: {self.theme.recovery}; padding: 4px 10px; "
                 "border-radius: 8px; font-weight: 700;")
             self.banner.setVisible(True)
+            self.banner.adjustSize()
         elif name == "stopped":
             item.setForeground(QColor(self.theme.muted))
         else:
@@ -332,15 +333,21 @@ class MonitorScreen(QWidget):
         if not self.config:
             return
         if self.iterative:
+            iteration = self.iteration
+            if not iteration:
+                iteration = max(
+                    (int(t.get("iteration", 0) or 0) for t in self.tasks),
+                    default=1)
+            iteration = max(1, iteration)
             current = [t for t in self.tasks
-                       if t.get("iteration", 0) == self.iteration]
+                       if t.get("iteration", 0) == iteration]
             done_in_iter = len(current)
             per_iter = max(1, self.total_tasks)
-            fraction = (((self.iteration - 1)
+            fraction = (((iteration - 1)
                          + min(1.0, done_in_iter / per_iter))
                         / self.max_iter)
             self.progress_label.setText(
-                f"Iteration {self.iteration} / {self.max_iter}")
+                f"Iteration {iteration} / {self.max_iter}")
         else:
             done = sum(1 for t in self.tasks if t.get("status") == "done")
             total = max(self.total_tasks, done)

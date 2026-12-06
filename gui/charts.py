@@ -106,7 +106,7 @@ def execution_time(records, theme):
     ax.set_title("Execution time by mode")
     if low < float("inf") and high > 0 and high / max(low, 1e-9) > 10:
         ax.set_yscale("log")
-    ax.legend(fontsize=8, ncol=len(modes))
+    ax.legend(fontsize=8, ncol=len(modes), loc="upper right")
     return _finish(fig)
 
 
@@ -234,12 +234,11 @@ def worker_timeline(entries, theme):
     ax.set_yticklabels(ylabels, fontsize=6)
     ax.invert_yaxis()
     ax.set_xlabel("Time since run start (s)")
-    ax.set_title("Worker timeline" +
-                 (" (comparison)" if len(entries) > 1 else ""))
-    handles = [mpatches.Patch(color=cmap[i], label=f"iteration {i}")
+    handles = [mpatches.Patch(color=cmap[i], label=f"Iter {i}")
                for i in all_iterations[:8]]
     handles.append(mpatches.Patch(color=theme.failure, label="failed"))
-    ax.legend(handles=handles, fontsize=6, ncol=min(5, len(handles)))
+    ax.legend(handles=handles, fontsize=6, ncol=min(5, len(handles)),
+              loc="lower center", bbox_to_anchor=(0.5, 1.01), frameon=False)
     return _finish(fig)
 
 
@@ -378,16 +377,16 @@ def live_resources(samples, theme):
     if not samples:
         return _empty(theme, "Waiting for CPU and RAM samples...")
     times = [s["time"] for s in samples]
-    fig = _figure(theme, (7.0, 2.8))
-    ax_cpu = fig.add_subplot(121)
-    ax_ram = fig.add_subplot(122)
+    fig = _figure(theme, (7.0, 3.6))
+    ax_cpu = fig.add_subplot(211)
+    ax_ram = fig.add_subplot(212, sharex=ax_cpu)
     for ax in (ax_cpu, ax_ram):
         _style_axes(ax, theme)
     ax_cpu.plot(times, [s["cpu_percent"] for s in samples],
                 color=theme.accent, lw=1.4)
     ax_cpu.set_ylim(0, 100)
     ax_cpu.set_title("CPU %")
-    ax_cpu.set_xlabel("Elapsed (s)")
+    ax_cpu.tick_params(labelbottom=False)
     ax_ram.plot(times, [s["ram_mb"] for s in samples],
                 color=theme.mode_colors["distributed"], lw=1.4)
     ax_ram.set_title("RAM (MB)")

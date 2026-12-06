@@ -141,12 +141,11 @@ def run_fake(config, callbacks, should_stop, controller=None):
             break
         if problem == "kmeans":
             callbacks.on_progress({"iteration": it, "shift": 0.01,
-                                   "sse": 1000.0 / it, "max_iter":
-                                   int(config["kmeans"]["max_iter"])})
+                                   "sse": 1000.0 / it,
+                                   "max_iter": iterations})
         else:
             callbacks.on_progress({"iteration": it, "delta": 0.01,
-                                   "max_iter": int(config["graph"].get(
-                                       "max_iter", 1))})
+                                   "max_iter": iterations})
 
     if controller is not None:
         controller.unregister()
