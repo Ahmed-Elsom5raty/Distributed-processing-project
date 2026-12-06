@@ -11,6 +11,89 @@ py -m venv .venv
 .venv\Scripts\python -m pytest
 ```
 
+## GUI (PySide6)
+
+The desktop application wraps both problems in one window with three screens and
+runs the engine in a background `QThread`, so the UI stays responsive. The code
+lives in `gui/`: `app.py` (sidebar and engine thread), `theme.py`, `widgets.py`,
+`charts.py` (pure matplotlib figure builders), `history.py`, `report.py`, plus
+`screens/` and `engine/`.
+
+```
+.venv\Scripts\python -m gui           # normal run
+.venv\Scripts\python -m gui --demo    # fake engine, no kmeans/ or graph/ needed
+.venv\Scripts\python -m gui --dark    # start in the dark theme
+```
+
+### Configure & Run
+
+Choose K-Means or Graph, generate or load a dataset, set the algorithm
+parameters and the execution settings (mode, workers, chunk size, scheduling,
+load balancing when supported, repetitions, seed and an optional kill timer).
+The study presets fill the dashboard with data: compare modes, workers sweep,
+chunk-size sweep, dataset-size sweep, K sweep, density sweep, scheduling
+comparison and load-balancing before/after. Each study also runs the
+sequential reference it needs, unless that exact run is already in the history.
+
+![Configure screen](docs/configure.png)
+
+### Live Monitor
+
+KPI tiles show mode/scheduling, elapsed time, active workers, completed and
+failed tasks, CPU, RAM and last/average/max task duration. The progress bar
+reports "iteration i / max_iter" for K-Means and PageRank, or completed tasks
+for BFS and degree. The CPU/RAM chart and the worker timeline grow while the
+run is going, and the event log shows worker failures in red and recoveries in
+green. Stop ends the study, and Kill worker (Dask only) requests a worker kill.
+
+![Live Monitor screen](docs/monitor.png)
+
+### Results
+
+The dashboard filters by problem, algorithm, dataset size, K and mode, then
+shows best speedup/efficiency, fastest mode, experiment count and recovered
+failures. The required 2x2 chart grid contains execution time, speedup and
+efficiency, chunk-size effect and the worker timeline. A second tab adds
+K-Means quality, graph density, chunk-size effects and scalability charts.
+Select one row to drive the timeline, or two rows to compare them on a shared
+time axis.
+
+![Results screen](docs/results.png)
+
+The history table is sortable, multi-selectable and persistent
+(`results/history.json`). It can be exported to CSV (with an optional per-task
+CSV for the selected run), every chart can be saved as PNG, and "Generate PDF
+report" builds the full multi-page report with reportlab in a worker thread
+before opening it.
+
+### Engine integration
+
+`gui/engine/registry.py` locates the runners and detects optional keywords with
+`inspect.signature`, so the GUI keeps working while the engine is upgraded:
+
+- `on_task`, `on_progress`, `on_event`, `should_stop` are forwarded as Qt
+  signals; widgets only update on the UI thread.
+- `controller=` enables the Kill worker button; if it is missing, the GUI
+  falls back to the `kill_after=` option and disables the button with a
+  tooltip.
+- `client=` reuses one shared Dask `LocalCluster`/`Client`, restarted when the
+  worker count changes and closed on exit.
+- `converged` and `stopped` are displayed when present.
+- The same seed generates one dataset and one set of K-Means initial centers in
+  the adapter, then every mode receives them, so all modes compare like for
+  like.
+- Final result arrays are stored in `results/runs/<id>.npz` for the
+  correctness check shown in the monitor and the history.
+
+The fake engine (`--demo` and the tests) implements the same callbacks,
+including worker kills, without importing `kmeans/` or `graph/`.
+
+GUI tests use `pytest-qt` with `QT_QPA_PLATFORM=offscreen`:
+
+```
+.venv\Scripts\python -m pytest tests/gui
+```
+
 ## Structure
 - `kmeans/data.py`: generate or load data, pick initial centers
 - `kmeans/core.py`: shared K-Means math and main loop
