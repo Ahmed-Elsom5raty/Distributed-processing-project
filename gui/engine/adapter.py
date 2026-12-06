@@ -10,6 +10,17 @@ from . import registry
 _DATA_CACHE = {}
 
 
+class _NoopMonitor:
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def snapshot(self):
+        return {}
+
+
 class NullCallbacks:
     def on_task(self, record):
         pass
@@ -87,11 +98,14 @@ def run_experiment(config, callbacks=None, controller=None, client=None):
     repeats = max(1, int(ex.get("repeats", 3)))
     workers = int(ex.get("workers", 1)) if config["mode"] != "sequential" else 1
 
-    from kmeans.monitor import Monitor
-    monitor = Monitor(interval=0.05)
     times, setups = [], []
     last = None
     stopped_early = False
+    if fake:
+        monitor = _NoopMonitor()
+    else:
+        from kmeans.monitor import Monitor
+        monitor = Monitor(interval=0.05)
     monitor.start()
     try:
         for index in range(repeats):

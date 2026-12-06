@@ -108,7 +108,10 @@ def supports(problem, mode, feature, algorithm=None):
     if feature == "balance":
         if problem != "graph" or algorithm == "bfs":
             return False
-        from graph.core import ALGORITHMS
+        try:
+            from graph.core import ALGORITHMS
+        except ImportError:
+            return False
         return accepts(ALGORITHMS[algorithm], "balance")
     if feature == "sources":
         return problem == "graph" and algorithm == "bfs"
