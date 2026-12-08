@@ -165,18 +165,89 @@ def run_fake(config, callbacks, should_stop, controller=None):
     if problem == "kmeans":
         k = int(config["kmeans"]["k"])
         dim = int(ds.get("dim", 2))
-        result["centers"] = np.round(rng.normal(size=(k, dim)), 3)
+        n = int(ds.get("n", 400))
+        centers = np.round(rng.uniform(-8, 8, size=(k, dim)), 3)
+        result["centers"] = centers
         result["sse"] = float(1000.0 / max(1, result["iterations"]))
+        m = min(n, 600)
+        labels = rng.integers(0, k, size=m)
+        sample_X = centers[labels] + rng.normal(scale=0.9, size=(m, dim))
+        if dim == 1:
+            sample_2d = np.column_stack([sample_X[:, 0], np.zeros(m)])
+            centers_2d = np.column_stack([centers[:, 0], np.zeros(k)])
+        else:
+            sample_2d = sample_X[:, :2]
+            centers_2d = centers[:, :2]
+        counts = np.bincount(labels, minlength=k)
+        if n > m:
+            counts = np.round(counts * (n / m)).astype(np.int64)
+        result["preview"] = {
+            "problem": "kmeans",
+            "n": n,
+            "dim": dim,
+            "k": k,
+            "sample_X": sample_2d,
+            "sample_labels": labels,
+            "centers_2d": centers_2d,
+            "centers": centers,
+            "cluster_counts": counts,
+            "projected": dim > 2,
+            "sampled": n > m,
+            "final_shift": 0.01,
+            "history": [],
+        }
     else:
         n = int(ds.get("n", 100))
+        avg_deg = float(ds.get("avg_degree", 5.0))
         result["algorithm"] = algorithm
+        result["edges"] = int(n * avg_deg)
         if algorithm == "bfs":
-            result["summary"] = np.ones((int(config["graph"]["sources"]), 3),
-                                        dtype=np.int64)
+            sources_n = int(config["graph"]["sources"])
+            reached = rng.integers(max(1, int(n * 0.5)), n + 1, size=sources_n)
+            max_d = rng.integers(3, 12, size=sources_n)
+            avg_d = rng.uniform(1.5, 4.5, size=sources_n)
+            sum_d = np.round(reached * avg_d).astype(np.int64)
+            summary = np.column_stack([reached, sum_d, max_d]).astype(np.int64)
+            result["summary"] = summary
+            result["preview"] = {
+                "problem": "graph",
+                "algorithm": "bfs",
+                "n": n,
+                "edges": result["edges"],
+                "avg_degree": avg_deg,
+                "summary": summary,
+                "sources_count": sources_n,
+                "history": [],
+            }
         elif algorithm == "degree":
-            result["degree"] = rng.integers(0, 20, size=n)
-            result["centrality"] = result["degree"] / max(1, n - 1)
+            deg = rng.integers(0, max(2, int(avg_deg * 4)), size=n)
+            cent = deg / max(1, n - 1)
+            result["degree"] = deg
+            result["centrality"] = cent
+            result["preview"] = {
+                "problem": "graph",
+                "algorithm": "degree",
+                "n": n,
+                "edges": result["edges"],
+                "avg_degree": avg_deg,
+                "degree": deg,
+                "centrality": cent,
+                "history": [],
+            }
         else:
             ranks = rng.random(n)
-            result["ranks"] = ranks / ranks.sum()
+            ranks = ranks / ranks.sum()
+            result["ranks"] = ranks
+            result["delta"] = 0.01
+            result["preview"] = {
+                "problem": "graph",
+                "algorithm": "pagerank",
+                "n": n,
+                "edges": result["edges"],
+                "avg_degree": avg_deg,
+                "ranks": ranks,
+                "delta": 0.01,
+                "damping": float(config["graph"]["damping"]),
+                "history": [],
+            }
     return result

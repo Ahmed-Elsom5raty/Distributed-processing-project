@@ -10,11 +10,16 @@ class ClusterManager:
         self._workers = None
 
     def get_client(self, workers):
-        """Return a client, restarting the cluster if the size changed."""
+        """Return a client, restarting the cluster if the size or health changed."""
         workers = max(1, int(workers))
         with self._lock:
             if self._client is not None and self._workers == workers:
-                return self._client
+                try:
+                    alive = len(self._client.scheduler_info().get("workers", {}))
+                    if alive == workers:
+                        return self._client
+                except Exception:
+                    pass
             self._stop_locked()
             from common.control import start_cluster
             self._cluster, self._client = start_cluster(workers)

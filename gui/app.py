@@ -1,8 +1,8 @@
 """Main window: sidebar navigation, the three screens and the engine thread."""
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (QButtonGroup, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QSizePolicy,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from .engine.cluster import ClusterManager
 from .engine.worker import EngineWorker
@@ -23,6 +23,7 @@ class MainWindow(QMainWindow):
         self.store = ExperimentStore()
         self.cluster = ClusterManager()
         self.setWindowTitle("Distributed Processing \u2014 GUI")
+        self.setMinimumSize(640, 480)
         self.resize(1320, 880)
         self._build()
         self._start_engine()
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
         root.addWidget(sidebar)
 
         self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.configure = ConfigureScreen(self.store, demo=self.demo,
                                          theme=self.theme)
         self.monitor = MonitorScreen(self.theme)
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
         self.worker.task_received.connect(self.monitor.add_task, queued)
         self.worker.progress.connect(self.monitor.update_progress, queued)
         self.worker.event_received.connect(self.monitor.add_event, queued)
+        self.worker.resource_sampled.connect(self.monitor.add_sample, queued)
         self.worker.experiment_finished.connect(self._experiment_finished,
                                                 queued)
         self.worker.study_finished.connect(self._study_finished, queued)
@@ -149,7 +152,8 @@ class MainWindow(QMainWindow):
         record = self.store.add(payload)
         self.monitor.finish_experiment(record,
                                        self.store.tasks(record["id"]),
-                                       self.store.events(record["id"]))
+                                       self.store.events(record["id"]),
+                                       preview=payload.get("preview"))
         if self.stack.currentWidget() is self.results:
             self.results.refresh()
         else:

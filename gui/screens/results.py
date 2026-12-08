@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog,
 
 from .. import charts, history, report
 from ..theme import mode_color
-from ..widgets import ChartCard, KpiTile, muted, section_title, title_label
+from ..widgets import (ChartCard, KpiTile, disable_wheel_on_inputs, muted,
+                       section_title, title_label, wrap_in_scroll_area)
 
 
 def _fmt(value, key=""):
@@ -145,13 +146,18 @@ class ResultsScreen(QWidget):
         self._report_worker = None
         self._progress = None
         self._dirty = False
+        self._more_dirty = True
         self._build()
         self._connect()
         self.refresh()
 
     # ------------------------------------------------------------------ UI
     def _build(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        outer.addWidget(wrap_in_scroll_area(content, min_width=760))
+        root = QVBoxLayout(content)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(10)
         header = QHBoxLayout()
@@ -198,7 +204,9 @@ class ResultsScreen(QWidget):
         root.addLayout(kpi_row)
 
         splitter = QSplitter(Qt.Vertical)
-        tabs = QTabWidget()
+        splitter.setMinimumHeight(640)
+        self.tabs = QTabWidget()
+        tabs = self.tabs
         dashboard = QWidget()
         grid = QGridLayout(dashboard)
         grid.setContentsMargins(6, 6, 6, 6)
@@ -252,17 +260,20 @@ class ResultsScreen(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeToContents)
+            QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMinimumHeight(180)
         history_layout.addWidget(self.table)
         splitter.addWidget(history_panel)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
 
+        disable_wheel_on_inputs(self)
         self._render_cards()
 
     def _connect(self):
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         for combo in self.filter_widgets.values():
             combo.currentIndexChanged.connect(self._update)
         self.model.modelReset.connect(self._selection_changed)
@@ -345,6 +356,7 @@ class ResultsScreen(QWidget):
     def _update(self):
         self._filtered = self._filtered_records()
         self.model.set_records(self._filtered)
+        self.table.resizeColumnsToContents()
         self._update_kpis()
         self._render_cards()
         self._update_timeline()
@@ -388,6 +400,12 @@ class ResultsScreen(QWidget):
         self.cards["chunk"].render(
             lambda theme: charts.chunk_size(self._filtered, theme),
             "Total time vs chunk size (log x-axis)")
+        self._more_dirty = True
+        if self.tabs.currentIndex() == 1:
+            self._render_more_cards()
+
+    def _render_more_cards(self):
+        self._more_dirty = False
         self.more_cards["quality"].render(
             lambda theme: charts.kmeans_quality(self._filtered, theme),
             "SSE and iterations to converge per mode and K")
@@ -400,6 +418,10 @@ class ResultsScreen(QWidget):
         self.more_cards["scalability"].render(
             lambda theme: charts.scalability(self._filtered, theme),
             "Speedup vs workers for each dataset size")
+
+    def _on_tab_changed(self, index):
+        if index == 1 and self._more_dirty:
+            self._render_more_cards()
 
     def _selected_records(self):
         rows = {index.row() for index in self.table.selectionModel()
@@ -459,6 +481,8 @@ class ResultsScreen(QWidget):
             self, "Choose a folder for the charts")
         if not directory:
             return
+        if self._more_dirty:
+            self._render_more_cards()
         cards = list(self.cards.items()) + list(self.more_cards.items())
         for key, card in cards:
             path = str(Path(directory) / f"{key}.png")
@@ -522,7 +546,13 @@ class ResultsScreen(QWidget):
         self.theme = theme
         self.model.theme = theme
         self.model.layoutChanged.emit()
-        for card in list(self.cards.values()) + list(self.more_cards.values()):
+        for card in self.cards.values():
             card.theme = theme
             card.refresh()
+        for card in self.more_cards.values():
+            card.theme = theme
+        if self.tabs.currentIndex() == 1:
+            self._render_more_cards()
+        else:
+            self._more_dirty = True
         self._update_timeline()

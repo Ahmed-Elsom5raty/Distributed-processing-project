@@ -1,11 +1,90 @@
 """Small reusable Qt widgets shared by the three screens."""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QPushButton, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSize, Qt, QTimer
+from PySide6.QtGui import QResizeEvent
+from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSpinBox, QComboBox,
+                               QDialog, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QPushButton, QScrollArea, QSizePolicy,
+                               QVBoxLayout, QWidget)
 from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
                                                NavigationToolbar2QT)
 from matplotlib.figure import Figure
+
+
+class NoWheelFilter(QObject):
+    """Ignore wheel events on inputs and forward scrolling to ancestor scroll area."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            parent = obj.parentWidget()
+            while parent is not None:
+                if isinstance(parent, QAbstractScrollArea):
+                    QCoreApplication.sendEvent(parent.viewport(), event)
+                    break
+                parent = parent.parentWidget()
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
+
+
+def disable_wheel_on_inputs(root):
+    """Prevent scroll-wheel hover from mutating spinboxes and comboboxes."""
+    flt = getattr(root, "_no_wheel_filter", None)
+    if flt is None:
+        flt = NoWheelFilter(root)
+        root._no_wheel_filter = flt
+    for widget in root.findChildren(QAbstractSpinBox) + root.findChildren(QComboBox):
+        widget.setFocusPolicy(Qt.StrongFocus)
+        widget.installEventFilter(flt)
+
+
+def wrap_in_scroll_area(content, min_width=0):
+    """Wrap a widget in a smooth borderless QScrollArea."""
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    if min_width > 0:
+        content.setMinimumWidth(min_width)
+    scroll.setWidget(content)
+    return scroll
+
+
+class _DebouncedCanvas(FigureCanvasQTAgg):
+    """FigureCanvasQTAgg that debounces Matplotlib redraws while resizing."""
+
+    def __init__(self, figure, delay_ms=110):
+        super().__init__(figure)
+        self._pending_size = None
+        self._old_size = QSize()
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(delay_ms)
+        self._resize_timer.timeout.connect(self._apply_resize)
+
+
+    def wheelEvent(self, event):
+        event.ignore()
+    def resizeEvent(self, event):
+        QWidget.resizeEvent(self, event)
+        size = event.size()
+        if size.width() > 0 and size.height() > 0:
+            if self._pending_size is None:
+                self._old_size = event.oldSize()
+            self._pending_size = QSize(size)
+            if self.isVisible():
+                self._resize_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._pending_size is not None:
+            self._apply_resize()
+
+    def _apply_resize(self):
+        if self._pending_size is None or not self.isVisible():
+            return
+        new_size = self._pending_size
+        old_size = self._old_size
+        self._pending_size = None
+        FigureCanvasQTAgg.resizeEvent(self, QResizeEvent(new_size, old_size))
 
 
 class KpiTile(QFrame):
@@ -70,9 +149,9 @@ class ChartCard(QFrame):
         self.subtitle.setObjectName("Muted")
         self.subtitle.setWordWrap(True)
         layout.addWidget(self.subtitle)
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(5, 3)))
+        self.canvas = _DebouncedCanvas(Figure(figsize=(5, 3)))
         self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.canvas.setMinimumHeight(210)
+        self.canvas.setMinimumSize(320, 210)
         layout.addWidget(self.canvas, 1)
 
     def render(self, builder, subtitle=None):
@@ -88,9 +167,17 @@ class ChartCard(QFrame):
         self.set_figure(figure)
 
     def set_figure(self, figure):
+        old = self.canvas.figure
+        w, h = self.canvas.width(), self.canvas.height()
+        if w > 0 and h > 0:
+            dpi = figure.dpi or 100.0
+            figure.set_size_inches(w / dpi, h / dpi, forward=False)
         self.canvas.figure = figure
         figure.set_canvas(self.canvas)
+        self.canvas._pending_size = None
         self.canvas.draw_idle()
+        if old is not None and old is not figure:
+            old.clear()
 
     def _save(self):
         path, _ = QFileDialog.getSaveFileName(

@@ -394,6 +394,176 @@ def live_resources(samples, theme):
     return _finish(fig)
 
 
+def kmeans_scatter(preview, theme):
+    """2D cluster scatter plot with centroids from K-Means preview."""
+    if not preview or preview.get("sample_X") is None:
+        return _empty(theme, "Run K-Means to view cluster scatter plot")
+    pts = np.asarray(preview["sample_X"])
+    labels = np.asarray(preview["sample_labels"])
+    centers = np.asarray(preview["centers_2d"])
+    if pts.size == 0 or centers.size == 0:
+        return _empty(theme, "No points to display")
+    import matplotlib
+    k = int(preview.get("k") or len(centers))
+    cmap_name = "tab10" if k <= 10 else ("tab20" if k <= 20 else "viridis")
+    cmap = matplotlib.colormaps.get_cmap(cmap_name)
+
+    fig = _figure(theme, (6.8, 4.0))
+    ax = fig.add_subplot(111)
+    _style_axes(ax, theme)
+    norm_k = max(1, (10 if k <= 10 else (20 if k <= 20 else k)) - 1)
+    if cmap_name in ("tab10", "tab20"):
+        colors = [cmap(int(lbl) % (10 if k <= 10 else 20)) for lbl in labels]
+        c_colors = [cmap(idx % (10 if k <= 10 else 20)) for idx in range(k)]
+    else:
+        colors = [cmap(int(lbl) / norm_k) for lbl in labels]
+        c_colors = [cmap(idx / norm_k) for idx in range(k)]
+
+    ax.scatter(pts[:, 0], pts[:, 1], c=colors, s=10, alpha=0.55,
+               linewidths=0)
+    ax.scatter(centers[:, 0], centers[:, 1], c=c_colors, marker="X", s=110,
+               edgecolors=theme.text, linewidths=1.1, zorder=5,
+               label="Centers")
+    if k <= 12:
+        for idx, (cx, cy) in enumerate(centers):
+            ax.annotate(f"C{idx}", (cx, cy), textcoords="offset points",
+                        xytext=(4, 4), fontsize=7, fontweight="bold",
+                        color=theme.text, zorder=6)
+
+    projected = preview.get("projected")
+    sampled = preview.get("sampled")
+    notes = []
+    if projected:
+        notes.append("PCA 2D")
+    if sampled:
+        notes.append(f"{len(pts):,} of {preview.get('n', len(pts)):,} pts")
+    suffix = f" ({', '.join(notes)})" if notes else ""
+    ax.set_title(f"K-Means clusters (K={k}){suffix}")
+    ax.set_xlabel("PC 1" if projected else "Feature 1")
+    ax.set_ylabel("PC 2" if projected else ("Feature 2" if preview.get("dim", 2) >= 2 else ""))
+    ax.legend(fontsize=7, loc="upper right")
+    return _finish(fig)
+
+
+def bfs_results(preview, theme):
+    """Shortest-path distance & reachability plots across BFS sources."""
+    summary = np.asarray(preview.get("summary", [])) if preview else np.empty((0, 3))
+    if summary.size == 0:
+        return _empty(theme, "Run BFS to view shortest-path metrics")
+    reached = summary[:, 0].astype(float)
+    sum_dist = summary[:, 1].astype(float)
+    max_dist = summary[:, 2].astype(float)
+    avg_dist = np.where(reached > 0, sum_dist / np.maximum(1.0, reached), 0.0)
+    n = max(1, int(preview.get("n") or 1))
+    reach_pct = reached / n * 100.0
+
+    fig = _figure(theme, (7.2, 3.8))
+    ax1 = fig.add_subplot(121)
+    ax2 = fig.add_subplot(122)
+    for ax in (ax1, ax2):
+        _style_axes(ax, theme)
+    bins1 = min(20, max(5, len(avg_dist) // 2))
+    ax1.hist(avg_dist, bins=bins1, color=theme.accent, alpha=0.85,
+             edgecolor=theme.panel)
+    ax1.axvline(float(np.mean(avg_dist)), color=theme.failure, ls="--", lw=1.2,
+                label=f"mean={np.mean(avg_dist):.2f}")
+    ax1.set_title("Mean shortest path per source")
+    ax1.set_xlabel("Avg distance (hops)")
+    ax1.set_ylabel("Sources")
+    ax1.legend(fontsize=7)
+
+    bins2 = min(20, max(5, len(max_dist) // 2))
+    ax2.hist(max_dist, bins=bins2, color=theme.mode_colors["distributed"],
+             alpha=0.85, edgecolor=theme.panel)
+    ax2.set_title(f"Max distance (avg reach {np.mean(reach_pct):.1f}%)")
+    ax2.set_xlabel("Farthest hop")
+    ax2.set_ylabel("Sources")
+    return _finish(fig)
+
+
+def pagerank_results(preview, theme):
+    """Top-N ranked nodes and PageRank score distribution."""
+    ranks = np.asarray(preview.get("ranks", [])) if preview else np.empty(0)
+    if ranks.size == 0:
+        return _empty(theme, "Run PageRank to view rank results")
+    top_n = min(10, len(ranks))
+    top_idx = np.argsort(ranks)[-top_n:]
+    top_vals = ranks[top_idx]
+
+    fig = _figure(theme, (7.4, 3.8))
+    ax1 = fig.add_subplot(121)
+    ax2 = fig.add_subplot(122)
+    for ax in (ax1, ax2):
+        _style_axes(ax, theme)
+
+    ys = np.arange(top_n)
+    ax1.barh(ys, top_vals, color=theme.accent, height=0.7)
+    ax1.set_yticks(ys)
+    ax1.set_yticklabels([f"Node {int(i)}" for i in top_idx], fontsize=7)
+    ax1.set_xlabel("PageRank score")
+    ax1.set_title(f"Top {top_n} nodes by PageRank")
+
+    positive = ranks[ranks > 0]
+    if positive.size > 0:
+        ax2.hist(positive, bins=min(30, max(8, int(math.sqrt(len(positive))))),
+                 color=theme.mode_colors["distributed"], alpha=0.85,
+                 edgecolor=theme.panel)
+        ax2.set_yscale("log")
+    ax2.set_xlabel("Rank")
+    ax2.set_ylabel("Nodes (log)")
+    ax2.set_title("Rank distribution")
+    return _finish(fig)
+
+
+def degree_results(preview, theme):
+    """Degree distribution (log-y) and top-N highest-degree hub nodes."""
+    degree = np.asarray(preview.get("degree", [])) if preview else np.empty(0)
+    if degree.size == 0:
+        return _empty(theme, "Run Degree centrality to view degree plots")
+    top_n = min(10, len(degree))
+    top_idx = np.argsort(degree)[-top_n:]
+    top_vals = degree[top_idx]
+
+    fig = _figure(theme, (7.4, 3.8))
+    ax1 = fig.add_subplot(121)
+    ax2 = fig.add_subplot(122)
+    for ax in (ax1, ax2):
+        _style_axes(ax, theme)
+
+    bins = min(30, max(6, int(np.unique(degree).size)))
+    ax1.hist(degree, bins=bins, color=theme.accent, alpha=0.85,
+             edgecolor=theme.panel)
+    if (degree > 0).any():
+        ax1.set_yscale("log")
+    ax1.set_xlabel("Total degree (in + out)")
+    ax1.set_ylabel("Nodes (log)")
+    ax1.set_title("Degree distribution")
+
+    ys = np.arange(top_n)
+    ax2.barh(ys, top_vals, color=theme.mode_colors["distributed"], height=0.7)
+    ax2.set_yticks(ys)
+    ax2.set_yticklabels([f"Node {int(i)}" for i in top_idx], fontsize=7)
+    ax2.set_xlabel("Degree")
+    ax2.set_title(f"Top {top_n} hub nodes")
+    return _finish(fig)
+
+
+def algorithm_results(preview, theme):
+    """Dispatch to the suitable algorithm result plot for MonitorScreen."""
+    if not preview:
+        return _empty(theme, "Run an experiment to view algorithm results")
+    if preview.get("problem") == "kmeans":
+        return kmeans_scatter(preview, theme)
+    algorithm = preview.get("algorithm")
+    if algorithm == "bfs":
+        return bfs_results(preview, theme)
+    if algorithm == "pagerank":
+        return pagerank_results(preview, theme)
+    if algorithm == "degree":
+        return degree_results(preview, theme)
+    return _empty(theme, "No algorithm plot available")
+
+
 def _fmt_size(value):
     if value is None:
         return "?"

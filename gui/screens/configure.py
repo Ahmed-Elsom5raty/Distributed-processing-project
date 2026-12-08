@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
 
 from .. import history
 from ..engine import registry
-from ..widgets import muted, section_title, title_label
+from ..widgets import (disable_wheel_on_inputs, muted, section_title,
+                       title_label, wrap_in_scroll_area)
 
 
 def _spin(minimum, maximum, value, step=1):
@@ -72,11 +73,8 @@ class ConfigureScreen(QWidget):
     def _build(self):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
         content = QWidget()
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+        outer.addWidget(wrap_in_scroll_area(content, min_width=640))
         root = QVBoxLayout(content)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
@@ -165,6 +163,7 @@ class ConfigureScreen(QWidget):
             self.study_grid.addWidget(button, index // 2, index % 2)
         root.addLayout(self.study_grid)
         root.addStretch(1)
+        disable_wheel_on_inputs(self)
 
     def _source_row(self, source_combo, path_edit, browse):
         row = QHBoxLayout()
@@ -202,12 +201,15 @@ class ConfigureScreen(QWidget):
     def _kmeans_dataset(self):
         box = QGroupBox("K-Means dataset")
         form = QFormLayout(box)
+        self._km_ds_form = form
         source, path, browse = self._dataset_base("km")
         form.addRow("Source", source)
-        path_row = QHBoxLayout()
+        self._km_path_row = QWidget()
+        path_row = QHBoxLayout(self._km_path_row)
+        path_row.setContentsMargins(0, 0, 0, 0)
         path_row.addWidget(path, 1)
         path_row.addWidget(browse)
-        form.addRow("CSV path", path_row)
+        form.addRow("CSV path", self._km_path_row)
         self.km_n = _spin(1, 5_000_000, 10_000)
         self.km_dim = _spin(1, 50, 2)
         self.km_true_k = _spin(1, 200, 5)
@@ -219,12 +221,15 @@ class ConfigureScreen(QWidget):
     def _graph_dataset(self):
         box = QGroupBox("Graph dataset")
         form = QFormLayout(box)
+        self._gr_ds_form = form
         source, path, browse = self._dataset_base("gr")
         form.addRow("Source", source)
-        path_row = QHBoxLayout()
+        self._gr_path_row = QWidget()
+        path_row = QHBoxLayout(self._gr_path_row)
+        path_row.setContentsMargins(0, 0, 0, 0)
         path_row.addWidget(path, 1)
         path_row.addWidget(browse)
-        form.addRow("CSV path", path_row)
+        form.addRow("CSV path", self._gr_path_row)
         self.gr_n = _spin(1, 5_000_000, 100_000)
         self.gr_degree = _dspin(0.1, 200.0, 5.0, decimals=1, step=1.0)
         self.gr_kind = QComboBox()
@@ -249,6 +254,7 @@ class ConfigureScreen(QWidget):
     def _graph_params(self):
         box = QGroupBox("Graph parameters")
         form = QFormLayout(box)
+        self._gr_param_form = form
         self.gr_algorithm = QComboBox()
         self.gr_algorithm.addItem("BFS", "bfs")
         self.gr_algorithm.addItem("PageRank", "pagerank")
@@ -267,6 +273,7 @@ class ConfigureScreen(QWidget):
     def _execution_group(self):
         box = QGroupBox("Execution settings")
         form = QFormLayout(box)
+        self._exec_form = form
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Sequential", "sequential")
         self.mode_combo.addItem("Multi-core", "multicore")
@@ -313,6 +320,7 @@ class ConfigureScreen(QWidget):
         self.mode_combo.currentIndexChanged.connect(self._update_visibility)
         self.km_source.currentIndexChanged.connect(self._update_visibility)
         self.gr_source.currentIndexChanged.connect(self._update_visibility)
+        self.fault_check.toggled.connect(self._update_visibility)
         self.start_button.clicked.connect(self._start)
         self.stop_button.clicked.connect(self.stop_requested.emit)
 
@@ -332,24 +340,35 @@ class ConfigureScreen(QWidget):
         self.dataset_stack.setCurrentIndex(index)
         self.param_stack.setCurrentIndex(index)
         algorithm = self._algorithm()
-        self.gr_sources.setVisible(problem == "graph" and algorithm == "bfs")
-        self.gr_damping.setVisible(problem == "graph"
-                                   and algorithm == "pagerank")
-        self.gr_max_iter.setVisible(problem == "graph"
-                                    and algorithm == "pagerank")
-        self.gr_tol.setVisible(problem == "graph"
-                               and algorithm == "pagerank")
-        self._source_changed(self.km_source, self.km_path, self.km_browse)
-        self._source_changed(self.gr_source, self.gr_path, self.gr_browse)
+        self._gr_param_form.setRowVisible(
+            self.gr_sources, problem == "graph" and algorithm == "bfs")
+        self._gr_param_form.setRowVisible(
+            self.gr_damping, problem == "graph" and algorithm == "pagerank")
+        self._gr_param_form.setRowVisible(
+            self.gr_max_iter, problem == "graph" and algorithm == "pagerank")
+        self._gr_param_form.setRowVisible(
+            self.gr_tol, problem == "graph" and algorithm == "pagerank")
+
+        km_loading = self.km_source.currentData() == "load"
+        self._km_ds_form.setRowVisible(self._km_path_row, km_loading)
+        for widget in (self.km_n, self.km_dim, self.km_true_k):
+            self._km_ds_form.setRowVisible(widget, not km_loading)
+
+        gr_loading = self.gr_source.currentData() == "load"
+        self._gr_ds_form.setRowVisible(self._gr_path_row, gr_loading)
+        for widget in (self.gr_n, self.gr_degree, self.gr_kind):
+            self._gr_ds_form.setRowVisible(widget, not gr_loading)
+
         mode = self._mode()
         self.workers_spin.setEnabled(mode != "sequential")
         self.scheduling_combo.setEnabled(mode != "sequential")
-        self.fault_check.setVisible(mode == "distributed")
-        self.kill_after_spin.setVisible(mode == "distributed"
-                                        and self.fault_check.isChecked())
+        self._exec_form.setRowVisible(self.fault_check, mode == "distributed")
+        self._exec_form.setRowVisible(
+            self.kill_after_spin,
+            mode == "distributed" and self.fault_check.isChecked())
         balance_supported = registry.supports(
             problem, mode, "balance", algorithm)
-        self.balance_check.setVisible(balance_supported)
+        self._exec_form.setRowVisible(self.balance_check, balance_supported)
         if not balance_supported:
             self.balance_check.setChecked(False)
         presets = registry.chunk_presets(problem, algorithm)

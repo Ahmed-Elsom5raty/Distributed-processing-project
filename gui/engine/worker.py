@@ -33,6 +33,9 @@ class _Callbacks:
     def on_repeat(self, index, total):
         self.worker.repeat_started.emit(int(index), int(total))
 
+    def on_sample(self, sample):
+        self.worker.resource_sampled.emit(dict(sample))
+
     def should_stop(self):
         return self.stop_event.is_set()
 
@@ -43,6 +46,7 @@ class EngineWorker(QObject):
     task_received = Signal(object)
     progress = Signal(object)
     event_received = Signal(object)
+    resource_sampled = Signal(object)
     experiment_finished = Signal(object)
     study_finished = Signal()
     failed = Signal(str)

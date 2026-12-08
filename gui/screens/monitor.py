@@ -1,7 +1,7 @@
-"""Screen 2: live monitor (KPIs, progress, live charts, events, summary)."""
+"""Screen 2: live monitor (KPIs, progress, live charts, algorithm results)."""
 import time
 
-import psutil
+import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
 from .. import charts, history
 from ..engine import registry
 from ..theme import mode_color
-from ..widgets import Badge, ChartCard, KpiTile, muted, section_title, title_label
+from ..widgets import (Badge, ChartCard, KpiTile, muted, section_title,
+                       title_label, wrap_in_scroll_area)
 
 
 def _fmt_time(seconds):
@@ -32,6 +33,7 @@ class MonitorScreen(QWidget):
         self.theme = theme
         self.config = None
         self.record = None
+        self.preview = None
         self.tasks = []
         self.events = []
         self.samples = []
@@ -47,6 +49,9 @@ class MonitorScreen(QWidget):
         self.running = False
         self.iterative = False
         self.kill_supported = False
+        self._kill_requested = False
+        self._resources_dirty = False
+        self._timeline_dirty = False
         self._last_cpu = 0.0
         self._build()
         self.timer = QTimer(self)
@@ -56,7 +61,11 @@ class MonitorScreen(QWidget):
 
     # ------------------------------------------------------------------ UI
     def _build(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        outer.addWidget(wrap_in_scroll_area(content, min_width=760))
+        root = QVBoxLayout(content)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(10)
         header = QHBoxLayout()
@@ -66,6 +75,16 @@ class MonitorScreen(QWidget):
         self.banner.setObjectName("Badge")
         self.banner.setVisible(False)
         header.addWidget(self.banner)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setObjectName("Danger")
+        self.stop_button.clicked.connect(self.stop_requested.emit)
+        self.kill_button = QPushButton("Kill worker")
+        self.kill_button.setEnabled(False)
+        self.kill_button.setToolTip("Available for Dask runs while tasks are "
+                                    "running.")
+        self.kill_button.clicked.connect(self._kill)
+        header.addWidget(self.stop_button)
+        header.addWidget(self.kill_button)
         root.addLayout(header)
         self.subtitle = muted("No run yet. Start an experiment on the "
                               "Configure screen.")
@@ -112,21 +131,22 @@ class MonitorScreen(QWidget):
         charts_row.addWidget(self.timeline_card, 1)
         root.addLayout(charts_row, 1)
 
-        bottom = QHBoxLayout()
-        events_box = QVBoxLayout()
-        events_box.addWidget(section_title("Event log"))
-        self.event_list = QListWidget()
-        self.event_list.setMinimumHeight(120)
-        events_box.addWidget(self.event_list)
-        bottom.addLayout(events_box, 1)
+        algo_row = QHBoxLayout()
+        self.algo_card = ChartCard("Algorithm results", self.theme)
+        self.algo_card.canvas.setMinimumSize(360, 240)
+        self.algo_card.render(
+            lambda theme: charts.algorithm_results(self.preview, theme),
+            "Cluster scatter plot (K-Means) or graph metrics plot.")
+        algo_row.addWidget(self.algo_card, 2)
 
         self.summary_card = QFrame()
         self.summary_card.setObjectName("Card")
         summary_layout = QVBoxLayout(self.summary_card)
         summary_layout.setContentsMargins(12, 10, 12, 10)
-        summary_layout.addWidget(section_title("Run summary"))
+        summary_layout.addWidget(section_title("Run summary & metrics"))
         self.summary_label = QLabel("")
         self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         summary_layout.addWidget(self.summary_label)
         self.correctness_badge = Badge("no reference", self.theme.muted)
         summary_layout.addWidget(self.correctness_badge)
@@ -134,23 +154,17 @@ class MonitorScreen(QWidget):
         self.open_button.clicked.connect(self._open_results)
         summary_layout.addWidget(self.open_button)
         summary_layout.addStretch(1)
-        self.summary_card.setMinimumWidth(250)
-        bottom.addWidget(self.summary_card)
-        root.addLayout(bottom)
+        self.summary_card.setMinimumWidth(270)
+        algo_row.addWidget(self.summary_card, 1)
+        root.addLayout(algo_row, 1)
 
-        buttons = QHBoxLayout()
-        self.stop_button = QPushButton("Stop")
-        self.stop_button.setObjectName("Danger")
-        self.stop_button.clicked.connect(self.stop_requested.emit)
-        self.kill_button = QPushButton("Kill worker")
-        self.kill_button.setEnabled(False)
-        self.kill_button.setToolTip("Available for Dask runs while tasks are "
-                                    "running.")
-        self.kill_button.clicked.connect(self._kill)
-        buttons.addWidget(self.stop_button)
-        buttons.addWidget(self.kill_button)
-        buttons.addStretch(1)
-        root.addLayout(buttons)
+        events_box = QVBoxLayout()
+        events_box.addWidget(section_title("Event log"))
+        self.event_list = QListWidget()
+        self.event_list.setMinimumHeight(110)
+        self.event_list.setMaximumHeight(180)
+        events_box.addWidget(self.event_list)
+        root.addLayout(events_box)
         self.summary_card.setVisible(False)
         self.stop_button.setEnabled(False)
 
@@ -159,9 +173,13 @@ class MonitorScreen(QWidget):
         self.tasks = []
         self.events = []
         self.samples = []
+        self.preview = None
         self.iteration = 0
         self.start_time = None
         self.end_time = None
+        self._kill_requested = False
+        self._resources_dirty = False
+        self._timeline_dirty = False
         self.progress.setValue(0)
         self.progress_label.setText("")
         for tile in self.tiles.values():
@@ -170,6 +188,9 @@ class MonitorScreen(QWidget):
         self.banner.setVisible(False)
         self.summary_card.setVisible(False)
         self.kill_button.setEnabled(False)
+        self.algo_card.render(
+            lambda theme: charts.algorithm_results(None, theme),
+            "Cluster scatter plot (K-Means) or graph metrics plot.")
 
     def begin_experiment(self, index, total, config):
         self._reset_live()
@@ -216,9 +237,13 @@ class MonitorScreen(QWidget):
         self.tasks = []
         self.events = []
         self.samples = []
+        self.preview = None
         self.iteration = 0
         self.start_time = time.time()
         self.end_time = None
+        self._kill_requested = False
+        self._resources_dirty = True
+        self._timeline_dirty = True
         self.progress.setValue(0)
         self.event_list.clear()
         self.banner.setVisible(False)
@@ -236,10 +261,27 @@ class MonitorScreen(QWidget):
 
     def add_task(self, record):
         self.tasks.append(record)
+        self._timeline_dirty = True
         self._update_task_kpis()
+
+    def add_sample(self, sample):
+        if not self.running:
+            return
+        cpu = float(sample.get("cpu_percent", 0.0))
+        ram = float(sample.get("ram_mb", 0.0))
+        self._last_cpu = cpu
+        self.samples.append({
+            "time": float(sample.get("time", 0.0)),
+            "cpu_percent": cpu,
+            "ram_mb": ram,
+        })
+        self.tiles["cpu"].set_value(f"{cpu:.0f}%")
+        self.tiles["ram"].set_value(f"{ram:.0f}")
+        self._resources_dirty = True
 
     def add_event(self, event):
         self.events.append(event)
+        self._timeline_dirty = True
         name = event.get("event", "")
         when = event.get("time")
         text = f"{self._clock(when)}  {name}"
@@ -276,45 +318,55 @@ class MonitorScreen(QWidget):
         self.event_list.scrollToBottom()
 
     def update_progress(self, info):
+        if info.get("total_tasks"):
+            self.total_tasks = max(1, int(info["total_tasks"]))
         self.iteration = int(info.get("iteration", self.iteration))
         if info.get("max_iter"):
             self.max_iter = max(1, int(info["max_iter"]))
         self._update_progress()
 
     # --------------------------------------------------------------- timer
+    def _active_worker_count(self):
+        if not self.tasks:
+            return 0
+        latest_iter = max((t.get("iteration", 0) for t in self.tasks),
+                          default=0)
+        active_ids = {t.get("worker_id") for t in self.tasks
+                      if t.get("iteration", 0) == latest_iter
+                      and t.get("status") == "done"}
+        dead_pids = {e.get("pid") for e in self.events
+                     if e.get("event") == "worker_killed"
+                     and e.get("pid") is not None}
+        return len(active_ids - dead_pids)
+
     def _tick(self):
         if not self.running:
             return
         elapsed = time.time() - (self.start_time or time.time())
         self.tiles["elapsed"].set_value(_fmt_time(elapsed))
-        try:
-            cpu = psutil.cpu_percent()
-            process = psutil.Process()
-            ram = 0.0
-            for proc in [process] + process.children(recursive=True):
-                try:
-                    ram += proc.memory_info().rss
-                except psutil.NoSuchProcess:
-                    pass
-            ram /= 1024 ** 2
-        except Exception:
-            cpu, ram = 0.0, 0.0
-        self._last_cpu = cpu
-        self.samples.append({"time": elapsed, "cpu_percent": cpu,
-                             "ram_mb": ram})
-        self.tiles["cpu"].set_value(f"{cpu:.0f}%")
-        self.tiles["ram"].set_value(f"{ram:.0f}")
         self._update_task_kpis()
         self._update_progress()
-        self.resource_card.refresh()
-        self.timeline_card.refresh()
-        active = len({t.get("worker_id") for t in self.tasks
-                      if t.get("iteration", 0) == self.iteration})
+        if self._resources_dirty:
+            self.resource_card.refresh()
+            self._resources_dirty = False
+        if self._timeline_dirty:
+            self.timeline_card.refresh()
+            self._timeline_dirty = False
+        active = self._active_worker_count()
         self.tiles["workers"].set_value(active)
-        self.kill_button.setEnabled(
+        can_kill = (
             self.kill_supported and self.running
-            and any(t.get("status") == "done" or t.get("status") == "failed"
-                    for t in self.tasks))
+            and not self._kill_requested
+            and any(t.get("status") in ("done", "failed")
+                    for t in self.tasks)
+        )
+        if can_kill:
+            alive_events = [e.get("alive") for e in self.events
+                            if e.get("event") == "failure_detected"
+                            and e.get("alive") is not None]
+            if alive_events and alive_events[-1] <= 1:
+                can_kill = False
+        self.kill_button.setEnabled(can_kill)
 
     def _update_task_kpis(self):
         durations = [max(0.0, t["end"] - t["start"]) for t in self.tasks]
@@ -356,10 +408,11 @@ class MonitorScreen(QWidget):
         self.progress.setValue(int(max(0.0, min(1.0, fraction)) * 1000))
 
     # ------------------------------------------------------------- finish
-    def finish_experiment(self, record, tasks=None, events=None):
+    def finish_experiment(self, record, tasks=None, events=None, preview=None):
         self.running = False
         self.timer.stop()
         self.record = record
+        self.preview = preview
         if tasks:
             self.tasks = tasks
         if events:
@@ -370,14 +423,94 @@ class MonitorScreen(QWidget):
         self.progress.setValue(1000)
         self.progress_label.setText("Finished")
         self._update_task_kpis()
+        self.tiles["workers"].set_value(
+            self._active_worker_count() or int(record.get("workers") or 1))
+        self.resource_card.refresh()
+        self.timeline_card.refresh()
+        self._resources_dirty = False
+        self._timeline_dirty = False
+        self.algo_card.render(
+            lambda theme: charts.algorithm_results(self.preview, theme),
+            self._algo_subtitle(record))
         self._show_summary(record)
+
+    def _algo_subtitle(self, record):
+        if record.get("problem") == "kmeans":
+            return (f"K-Means cluster scatter (K={record.get('k')}, "
+                    f"n={record.get('n', 0):,})")
+        alg = record.get("algorithm")
+        if alg == "bfs":
+            return f"BFS shortest-path & reachability ({record.get('sources')} sources)"
+        if alg == "pagerank":
+            return f"PageRank top nodes & rank distribution (n={record.get('n', 0):,})"
+        if alg == "degree":
+            return f"Degree centrality distribution & top hubs (n={record.get('n', 0):,})"
+        return "Algorithm results"
+
+    def _algorithm_metrics_lines(self, record):
+        preview = self.preview or {}
+        lines = []
+        if record.get("problem") == "kmeans":
+            if record.get("quality") is not None:
+                lines.append(f"Final SSE: {record['quality']:.4f}")
+            if preview.get("final_shift") is not None:
+                lines.append(f"Final shift: {preview['final_shift']:.2e}")
+            counts = preview.get("cluster_counts")
+            if counts is not None and len(counts):
+                counts = np.asarray(counts)
+                non_empty = int(np.sum(counts > 0))
+                lines.append(
+                    f"Clusters: {non_empty}/{len(counts)} non-empty "
+                    f"(min={int(counts.min()):,}, max={int(counts.max()):,})")
+            return lines
+
+        alg = record.get("algorithm")
+        if alg == "bfs":
+            summary = np.asarray(preview.get("summary", []))
+            if summary.size:
+                reached = summary[:, 0].astype(float)
+                sum_d = summary[:, 1].astype(float)
+                max_d = summary[:, 2].astype(float)
+                n = max(1, int(preview.get("n") or record.get("n") or 1))
+                avg_d = np.where(reached > 0, sum_d / np.maximum(1.0, reached), 0.0)
+                lines.append(f"Sources: {len(summary)} • Graph: {n:,} nodes, "
+                             f"{preview.get('edges', record.get('edges') or 0):,} edges")
+                lines.append(f"Reachable: avg {np.mean(reached):.0f} "
+                             f"({np.mean(reached) / n * 100:.1f}%), "
+                             f"min {int(reached.min()):,}, max {int(reached.max()):,}")
+                lines.append(f"Shortest path: avg {np.mean(avg_d):.2f}, "
+                             f"max {int(max_d.max())} hops")
+        elif alg == "pagerank":
+            ranks = np.asarray(preview.get("ranks", []))
+            if ranks.size:
+                top_idx = np.argsort(ranks)[-3:][::-1]
+                top_str = ", ".join(f"{int(i)}:{ranks[i]:.4f}" for i in top_idx)
+                delta = preview.get("delta")
+                delta_str = f"{delta:.2e}" if delta is not None else "-"
+                lines.append(f"Final delta: {delta_str} • Rank sum: {ranks.sum():.6f}")
+                lines.append(f"Rank min/mean/max: {ranks.min():.2e} / "
+                             f"{ranks.mean():.2e} / {ranks.max():.4f}")
+                lines.append(f"Top nodes: {top_str}")
+        elif alg == "degree":
+            deg = np.asarray(preview.get("degree", []))
+            cent = np.asarray(preview.get("centrality", []))
+            if deg.size:
+                hub = int(np.argmax(deg))
+                hub_cent = float(cent[hub]) if cent.size > hub else 0.0
+                lines.append(f"Nodes: {len(deg):,} • Edges: "
+                             f"{preview.get('edges', record.get('edges') or 0):,}")
+                lines.append(f"Degree min/mean/median/max: {int(deg.min())} / "
+                             f"{deg.mean():.2f} / {np.median(deg):.1f} / "
+                             f"{int(deg.max())}")
+                lines.append(f"Top hub: node {hub} (deg={int(deg[hub])}, "
+                             f"centrality={hub_cent:.4f})")
+        return lines
 
     def _show_summary(self, record):
         self.summary_card.setVisible(True)
         iterations = record.get("iterations", 0)
         status = ("stopped" if record.get("stopped") else
                   "converged" if record.get("converged") else "max iterations")
-        quality = record.get("quality")
         lines = [
             f"Total time: {_fmt_time(record.get('avg_time'))}",
             f"Iterations: {iterations} ({status})",
@@ -385,8 +518,7 @@ class MonitorScreen(QWidget):
             f"Tasks: {record.get('tasks')} \u2022 "
             f"Failed: {record.get('failed_tasks')}",
         ]
-        if quality is not None:
-            lines.append(f"SSE: {quality:.4f}")
+        lines.extend(self._algorithm_metrics_lines(record))
         if record.get("speedup"):
             lines.append(f"Speedup: {record['speedup']:.2f}x \u2022 "
                          f"Efficiency: {record.get('efficiency', 0):.2f}")
@@ -404,6 +536,7 @@ class MonitorScreen(QWidget):
             self.open_results.emit(self.record["id"])
 
     def _kill(self):
+        self._kill_requested = True
         self.kill_button.setEnabled(False)
         self.kill_requested.emit()
 
@@ -418,8 +551,10 @@ class MonitorScreen(QWidget):
         self.theme = theme
         self.resource_card.theme = theme
         self.timeline_card.theme = theme
+        self.algo_card.theme = theme
         self.resource_card.refresh()
         self.timeline_card.refresh()
+        self.algo_card.refresh()
 
     @staticmethod
     def _clock(when):

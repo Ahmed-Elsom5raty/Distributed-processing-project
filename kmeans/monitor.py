@@ -7,8 +7,9 @@ import psutil
 class Monitor:
     # collects CPU, RAM, workers and task counts while a run is going
 
-    def __init__(self, interval=0.2):
+    def __init__(self, interval=0.2, on_sample=None):
         self.interval = interval
+        self.on_sample = on_sample
         self.samples = []
         self.completed = 0
         self.failed = 0
@@ -29,9 +30,15 @@ class Monitor:
         return total / 1024**2
 
     def _sample(self):
-        self.samples.append({"time": time.time() - self._start,
-                             "cpu_percent": psutil.cpu_percent(),
-                             "ram_mb": self._ram_mb()})
+        sample = {"time": time.time() - self._start,
+                  "cpu_percent": psutil.cpu_percent(),
+                  "ram_mb": self._ram_mb()}
+        self.samples.append(sample)
+        if self.on_sample is not None:
+            try:
+                self.on_sample(sample)
+            except Exception:
+                pass
 
     def _loop(self):
         while not self._stop.wait(self.interval):

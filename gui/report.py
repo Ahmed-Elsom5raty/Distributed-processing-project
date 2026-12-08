@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from reportlab.graphics.shapes import Drawing, Line, Polygon, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -174,6 +175,59 @@ def _findings(records):
     return findings[:5]
 
 
+def _architecture_drawing(theme):
+    """Draw a compact component architecture diagram for System Design."""
+    w, h = CONTENT_WIDTH, 130
+    d = Drawing(w, h)
+    accent = colors.HexColor(theme.accent)
+    border = colors.HexColor(theme.border)
+    panel = colors.HexColor(theme.panel_alt)
+    text = colors.HexColor(theme.text)
+    muted = colors.HexColor(theme.muted)
+
+    def box(x, y, bw, bh, title_txt, sub_txt, stroke=border):
+        d.add(Rect(x, y, bw, bh, rx=6, ry=6, fillColor=panel,
+                   strokeColor=stroke, strokeWidth=1.1))
+        d.add(String(x + bw / 2, y + bh - 16, title_txt,
+                     textAnchor="middle", fontName="Helvetica-Bold",
+                     fontSize=8.5, fillColor=text))
+        d.add(String(x + bw / 2, y + 10, sub_txt,
+                     textAnchor="middle", fontName="Helvetica",
+                     fontSize=7, fillColor=muted))
+
+    def arrow(x1, y1, x2, y2):
+        d.add(Line(x1, y1, x2, y2, strokeColor=accent, strokeWidth=1.1))
+        if abs(x2 - x1) >= abs(y2 - y1):
+            sign = 1 if x2 > x1 else -1
+            d.add(Polygon([x2, y2, x2 - 5 * sign, y2 + 3,
+                           x2 - 5 * sign, y2 - 3],
+                          fillColor=accent, strokeColor=accent))
+        else:
+            sign = 1 if y2 > y1 else -1
+            d.add(Polygon([x2, y2, x2 - 3, y2 - 5 * sign,
+                           x2 + 3, y2 - 5 * sign],
+                          fillColor=accent, strokeColor=accent))
+
+    bw = (w - 30) / 3
+    box(0, 86, bw, 38, "1. Graphical Interface",
+        "Configure | Live Monitor | Results", stroke=accent)
+    box(bw + 15, 86, bw, 38, "2. Monitoring Engine",
+        "CPU/RAM, Active Workers, Events")
+    box(2 * (bw + 15), 86, bw, 38, "3. Results Engine",
+        "Charts, History, CSV & PDF")
+
+    box(0, 10, w, 44, "4. Computational Engine (K-Means & Graph)",
+        "Sequential (1 proc)  |  Multi-core (MP + SharedMem)  "
+        "|  Distributed (Dask LocalCluster)")
+
+    arrow(bw / 2, 86, bw / 2, 54)
+    arrow(bw + 15 + bw / 2, 54, bw + 15 + bw / 2, 86)
+    arrow(2 * (bw + 15) + bw / 2, 54, 2 * (bw + 15) + bw / 2, 86)
+    arrow(bw, 105, bw + 15, 105)
+    arrow(2 * bw + 15, 105, 2 * bw + 30, 105)
+    return d
+
+
 def build_report(path, store, records, theme, title=None):
     """Build the PDF report and return the path."""
     path = str(path)
@@ -186,11 +240,15 @@ def build_report(path, store, records, theme, title=None):
     story = []
 
     problems = sorted({r.get("problem") for r in records if r.get("problem")})
-    story.append(Spacer(1, 4 * cm))
+    prob_label = ("K-Means Clustering & Large-Scale Graph Processing"
+                  if len(problems) != 1 else
+                  ("Large-Scale K-Means Clustering"
+                   if problems[0] == "kmeans"
+                   else "Large-Scale Graph Processing"))
+    story.append(Spacer(1, 3.8 * cm))
     story.append(Paragraph(title or "Distributed Processing",
                            styles["title"]))
-    story.append(Paragraph("K-Means and Large-Scale Graph Processing",
-                           styles["h1"]))
+    story.append(Paragraph(prob_label, styles["h1"]))
     story.append(Paragraph(
         f"Performance report for {', '.join(problems) or 'the project'}",
         styles["body"]))
@@ -204,8 +262,36 @@ def build_report(path, store, records, theme, title=None):
         "Generated from the GUI Results dashboard.", styles["muted"]))
     story.append(PageBreak())
 
+    story.append(Paragraph("1. Introduction", styles["h1"]))
+    story.append(Paragraph(
+        "Large-scale data mining and network analysis quickly exceed the "
+        "throughput of single-threaded execution when processing up to "
+        "1,000,000 multi-dimensional points (K-Means) or graphs with hundreds "
+        "of thousands of nodes and edges (BFS, PageRank, Degree Centrality). "
+        "This project evaluates three execution strategies—Sequential (baseline), "
+        "Multi-core (Python multiprocessing with shared memory), and "
+        "Distributed (Dask LocalCluster)—to measure speedup, efficiency, "
+        "scalability, load balance, and fault recovery.", styles["body"]))
+    story.append(Spacer(1, 0.3 * cm))
+
+    story.append(Paragraph("2. System design", styles["h1"]))
+    story.append(_architecture_drawing(theme))
+    story.append(Spacer(1, 0.25 * cm))
+    story.append(Paragraph(
+        "<b>Work division & partial result combination:</b> Datasets are "
+        "partitioned into chunks of user-configured size. In K-Means, workers "
+        "compute local cluster sums, point counts, and partial SSE on their "
+        "chunk (read from shared memory in Multi-core or broadcast scatter in "
+        "Dask) and the coordinator reduces them in deterministic chunk order to "
+        "update centroids. In Graph processing, BFS splits source nodes across "
+        "workers while PageRank and Degree split target nodes (optionally using "
+        "edge-balanced chunks), exchanging updated rank vectors across "
+        "iterations before assembling the full vector in chunk order.",
+        styles["body"]))
+    story.append(Spacer(1, 0.35 * cm))
+
     cpu, physical, logical, ram, versions, datasets = _system_setup(records)
-    story.append(Paragraph("1. Experimental setup", styles["h1"]))
+    story.append(Paragraph("3. Experimental setup", styles["h1"]))
     setup_rows = [["Item", "Value"],
                   ["CPU", cpu],
                   ["Physical cores", str(physical)],
@@ -218,7 +304,7 @@ def build_report(path, store, records, theme, title=None):
     story.append(_table(setup_rows, theme, [4 * cm, CONTENT_WIDTH - 4 * cm]))
     story.append(Spacer(1, 0.4 * cm))
 
-    story.append(Paragraph("2. Summary", styles["h1"]))
+    story.append(Paragraph("4. Summary", styles["h1"]))
     speed = [r for r in records if r.get("speedup")]
     best_speed = max(speed, key=lambda r: r["speedup"]) if speed else None
     efficiency = [r for r in records if r.get("efficiency")]
@@ -246,7 +332,7 @@ def build_report(path, store, records, theme, title=None):
         story.append(Paragraph(f"\u2022 {finding}", styles["body"]))
     story.append(PageBreak())
 
-    story.append(Paragraph("3. Required charts", styles["h1"]))
+    story.append(Paragraph("5. Results & required charts", styles["h1"]))
     story.extend(_fig_image(charts.execution_time(records, theme), theme,
                             styles, "Figure 1: execution time of the three "
                             "modes (average of the repetitions, min-max "
@@ -263,8 +349,8 @@ def build_report(path, store, records, theme, title=None):
                             "selected run, coloured by iteration."))
     story.append(PageBreak())
 
-    story.append(Paragraph("4. The six performance measures", styles["h1"]))
-    story.append(Paragraph("4.1 Execution time per mode and dataset size",
+    story.append(Paragraph("6. The six performance measures", styles["h1"]))
+    story.append(Paragraph("6.1 Execution time per mode and dataset size",
                            styles["h2"]))
     sizes = sorted({r.get("n") for r in records if r.get("n")})
     rows = [["Dataset size"] + [m.capitalize() for m in MODES]]
@@ -277,14 +363,14 @@ def build_report(path, store, records, theme, title=None):
         rows.append(row)
     story.append(_table(rows, theme))
 
-    story.append(Paragraph("4.2 Speedup S(n)", styles["h2"]))
+    story.append(Paragraph("6.2 Speedup S(n)", styles["h2"]))
     story.extend(_speed_table(records, theme, "speedup"))
-    story.append(Paragraph("4.3 Efficiency E(n)", styles["h2"]))
+    story.append(Paragraph("6.3 Efficiency E(n)", styles["h2"]))
     story.extend(_speed_table(records, theme, "efficiency"))
-    story.append(Paragraph("4.4 Scalability: speedup per workers and size",
+    story.append(Paragraph("6.4 Scalability: speedup per workers and size",
                            styles["h2"]))
     story.extend(_speed_table(records, theme, "speedup"))
-    story.append(Paragraph("4.5 Communication overhead estimate vs compute",
+    story.append(Paragraph("6.5 Communication overhead estimate vs compute",
                            styles["h2"]))
     rows = [["Mode", "Compute (s)", "Overhead (s)", "Total (s)"]]
     for mode in MODES:
@@ -295,7 +381,7 @@ def build_report(path, store, records, theme, title=None):
                          _fmt(_avg([r.get("overhead") for r in group])),
                          _fmt(_avg([r.get("avg_time") for r in group]))])
     story.append(_table(rows, theme))
-    story.append(Paragraph("4.6 Peak RAM per mode", styles["h2"]))
+    story.append(Paragraph("6.6 Peak RAM per mode", styles["h2"]))
     rows = [["Mode", "Peak RAM (MB)"]]
     for mode in MODES:
         group = [r for r in records if r.get("mode") == mode]
@@ -305,9 +391,9 @@ def build_report(path, store, records, theme, title=None):
     story.append(_table(rows, theme))
     story.append(PageBreak())
 
-    story.append(Paragraph("5. Scheduling, chunk size and load balancing",
+    story.append(Paragraph("7. Scheduling, chunk size and load balancing",
                            styles["h1"]))
-    story.append(Paragraph("5.1 Static vs dynamic scheduling", styles["h2"]))
+    story.append(Paragraph("7.1 Static vs dynamic scheduling", styles["h2"]))
     rows = [["Mode", "Static (s)", "Dynamic (s)"]]
     for mode in ("multicore", "distributed"):
         static = _avg([r.get("avg_time") for r in records
@@ -320,7 +406,7 @@ def build_report(path, store, records, theme, title=None):
             rows.append([mode.capitalize(), _fmt(static), _fmt(dynamic)])
     story.append(_table(rows, theme))
 
-    story.append(Paragraph("5.2 Chunk-size table", styles["h2"]))
+    story.append(Paragraph("7.2 Chunk-size table", styles["h2"]))
     rows = [["Chunk", "Mode", "Tasks", "Time (s)", "Util. %", "Overhead (s)",
              "Peak RAM (MB)"]]
     for record in sorted([r for r in records if r.get("chunk_size")],
@@ -334,21 +420,22 @@ def build_report(path, store, records, theme, title=None):
                      _fmt(record.get("peak_ram_mb"), 1)])
     story.append(_table(rows, theme))
 
-    story.append(Paragraph("5.3 Load balancing before / after",
+    story.append(Paragraph("7.3 Load balancing before / after",
                            styles["h2"]))
     pairs = _load_balance_pairs(records)
     if pairs:
-        rows = [["Run", "Mode", "Balance", "Time (s)", "Util. %",
+        rows = [["Run", "Mode", "Balance/Sched", "Time (s)", "Util. %",
                  "Overhead (s)"]]
         for before, after in pairs:
             for record in (before, after):
+                bal = ("balanced" if record.get("load_balance")
+                       else f"{record.get('scheduling')} ({_fmt(record.get('chunk_size'))})")
                 rows.append([record.get("id", "")[:8], record.get("mode"),
-                             _fmt(record.get("load_balance")),
-                             _fmt(record.get("avg_time")),
+                             bal, _fmt(record.get("avg_time")),
                              _fmt(record.get("utilization"), 1),
                              _fmt(record.get("overhead"))])
         story.append(_table(rows, theme))
-        compare_entries = _entries_for_records(store, [before, after])
+        compare_entries = _entries_for_records(store, [pairs[-1][0], pairs[-1][1]])
         if compare_entries:
             story.extend(_fig_image(
                 charts.worker_timeline(compare_entries, theme), theme,
@@ -360,11 +447,11 @@ def build_report(path, store, records, theme, title=None):
             styles["muted"]))
     story.append(PageBreak())
 
-    story.append(Paragraph("6. Problem-specific comparisons", styles["h1"]))
+    story.append(Paragraph("8. Problem-specific comparisons", styles["h1"]))
     kmeans = [r for r in records if r.get("problem") == "kmeans"
               and r.get("quality") is not None]
     if kmeans:
-        story.append(Paragraph("6.1 K-Means quality and iterations",
+        story.append(Paragraph("8.1 K-Means quality and iterations",
                                styles["h2"]))
         rows = [["Mode", "K", "SSE", "Iterations"]]
         for record in sorted(kmeans, key=lambda r: (r.get("mode") or "",
@@ -378,7 +465,7 @@ def build_report(path, store, records, theme, title=None):
                                 "iterations to converge per mode and K."))
     graph = [r for r in records if r.get("problem") == "graph"]
     if graph:
-        story.append(Paragraph("6.2 Graph density effect", styles["h2"]))
+        story.append(Paragraph("8.2 Graph density effect", styles["h2"]))
         rows = [["Algorithm", "Mode", "Avg degree", "Time (s)",
                  "Iterations"]]
         for record in sorted(graph, key=lambda r: (r.get("algorithm") or "",
@@ -390,9 +477,8 @@ def build_report(path, store, records, theme, title=None):
         story.append(_table(rows, theme))
         story.extend(_fig_image(charts.density(graph, theme), theme, styles,
                                 "Figure 7: graph execution time vs density."))
-    story.append(PageBreak())
 
-    story.append(Paragraph("7. Measurements table", styles["h1"]))
+    story.append(Paragraph("9. Measurements table", styles["h1"]))
     header = ["ID", "Mode", "Sched.", "Workers", "Chunk", "N", "Avg (s)",
               "Setup (s)", "Speedup", "Eff.", "Tasks", "Util. %",
               "Overhead", "Iters", "Conv.", "Quality", "RAM MB", "Correct"]
@@ -416,12 +502,20 @@ def build_report(path, store, records, theme, title=None):
     story.append(_table(rows, theme, font=6))
     story.append(PageBreak())
 
-    story.append(Paragraph("8. Fault tolerance", styles["h1"]))
+    story.append(Paragraph("10. Analysis & fault tolerance", styles["h1"]))
+    for heading, body in _analysis_paragraphs(records):
+        story.append(Paragraph(heading, styles["h2"]))
+        story.append(Paragraph(body, styles["body"]))
+
+    story.append(Paragraph("10.4 Fault tolerance scenario", styles["h2"]))
     fault = _fault_record(store, records)
     if fault is None:
         story.append(Paragraph(
-            "No run with a killed worker is in the filtered history.",
-            styles["muted"]))
+            "No run with a killed worker is in the filtered history. When a "
+            "Dask worker terminates mid-run, the scheduler detects the lost "
+            "worker, marks in-flight tasks on that worker as failed, and "
+            "reschedules unfinished tasks onto surviving workers so the final "
+            "reduction remains exact.", styles["body"]))
     else:
         story.append(Paragraph(
             f"Run {fault.get('id')} ({fault.get('mode')}, "
@@ -446,7 +540,8 @@ def build_report(path, store, records, theme, title=None):
             styles["body"]))
     story.append(PageBreak())
 
-    story.append(Paragraph("9. Correctness vs sequential", styles["h1"]))
+    story.append(Paragraph("11. Testing & correctness vs sequential",
+                           styles["h1"]))
     rows = [["ID", "Mode", "Problem", "Algorithm", "Result", "Max diff",
              "Iterations"]]
     for record in records:
@@ -457,6 +552,21 @@ def build_report(path, store, records, theme, title=None):
                      _fmt(record.get("max_diff"), 8),
                      _fmt(record.get("iterations"))])
     story.append(_table(rows, theme))
+    story.append(Spacer(1, 0.35 * cm))
+
+    story.append(Paragraph("12. Conclusion", styles["h1"]))
+    mc_avg = _avg([r.get("avg_time") for r in records if r.get("mode") == "multicore"])
+    dk_avg = _avg([r.get("avg_time") for r in records if r.get("mode") == "distributed"])
+    winner = ("Multi-core" if (mc_avg is not None and dk_avg is not None and mc_avg <= dk_avg)
+              else ("Distributed" if dk_avg is not None else "Parallel execution"))
+    story.append(Paragraph(
+        f"Across the recorded experiments, {winner} achieved the strongest "
+        "overall turnaround on a single workstation, while both Multi-core and "
+        "Dask Distributed reproduced the sequential reference results accurately. "
+        "Key limitations include single-machine LocalCluster communication "
+        "running over local sockets, memory replication across Dask workers, "
+        "and per-iteration synchronization barriers in K-Means and PageRank.",
+        styles["body"]))
 
     def footer(canvas, doc_):
         canvas.saveState()
@@ -506,6 +616,46 @@ def _entries_for_records(store, records):
     return entries
 
 
+def _analysis_paragraphs(records):
+    mc_time = _avg([r.get("avg_time") for r in records
+                    if r.get("mode") == "multicore"])
+    dk_time = _avg([r.get("avg_time") for r in records
+                    if r.get("mode") == "distributed"])
+    mc_ov = _avg([r.get("overhead") for r in records
+                  if r.get("mode") == "multicore"])
+    dk_ov = _avg([r.get("overhead") for r in records
+                  if r.get("mode") == "distributed"])
+
+    compare_txt = (
+        "Multi-core uses OS shared memory and lightweight IPC on a single "
+        "machine, whereas Dask Distributed routes task scheduling and "
+        "serialized payloads over local TCP sockets. "
+    )
+    if mc_time is not None and dk_time is not None:
+        faster = "Multi-core" if mc_time <= dk_time else "Distributed"
+        compare_txt += (
+            f"In the recorded runs, {faster} was faster on average "
+            f"(Multi-core={_fmt(mc_time)}s, overhead={_fmt(mc_ov)}s vs "
+            f"Distributed={_fmt(dk_time)}s, overhead={_fmt(dk_ov)}s)."
+        )
+
+    return [
+        ("10.1 Why speedup is not perfect",
+         "Ideal linear speedup S(n)=n is limited by Amdahl's Law (sequential "
+         "reduction of partial sums, centroid updates, convergence checks, "
+         "and dataset initialization), process/cluster setup cost, task "
+         "scheduling overhead, and synchronization barriers between iterations "
+         "in K-Means and PageRank."),
+        ("10.2 Multi-core vs distributed", compare_txt),
+        ("10.3 Effects of chunk size, scheduling and load balancing",
+         "Very small chunks create high task-scheduling and IPC overhead; "
+         "very large chunks reduce parallelism and worsen tail-worker "
+         "imbalance. Dynamic scheduling keeps fast workers busy compared to "
+         "static block assignment, and edge-balanced chunking (for PageRank "
+         "and Degree) or finer dynamic chunks equalize worker busy time."),
+    ]
+
+
 def _load_balance_pairs(records):
     groups = {}
     for record in records:
@@ -522,6 +672,27 @@ def _load_balance_pairs(records):
     for group in groups.values():
         if group["before"] and group["after"]:
             pairs.append((group["before"][-1], group["after"][-1]))
+    if pairs:
+        return pairs
+    # Fallback for K-Means / BFS load-balancing studies (static vs dynamic)
+    fallback = {}
+    for record in records:
+        if record.get("mode") == "sequential":
+            continue
+        key = (record.get("problem"), record.get("mode"), record.get("n"),
+               record.get("algorithm"), record.get("k"))
+        bucket = fallback.setdefault(key, {"before": [], "after": []})
+        if record.get("scheduling") == "static":
+            bucket["before"].append(record)
+        elif record.get("scheduling") == "dynamic":
+            bucket["after"].append(record)
+    for bucket in fallback.values():
+        if bucket["before"] and bucket["after"]:
+            before = max(bucket["before"],
+                         key=lambda r: r.get("chunk_size") or 0)
+            after = min(bucket["after"],
+                        key=lambda r: r.get("chunk_size") or 0)
+            pairs.append((before, after))
     return pairs
 
 

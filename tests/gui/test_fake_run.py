@@ -39,6 +39,9 @@ def test_fake_run_live_updates_and_counts(qtbot, tmp_path, monkeypatch):
     assert len(received) == record["tasks"]
     assert len(progress) > 0
     assert window.monitor.tasks
+    assert window.monitor.preview is not None
+    assert int(window.monitor.tiles["workers"].value_label.text()) >= 1
+    assert "Final SSE:" in window.monitor.summary_label.text()
     window.close()
 
 
